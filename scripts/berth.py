@@ -27,7 +27,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+# Worked out once, at start. `berth` on the PATH is a link to this file, and setup replaces that
+# link, so resolving it later, in the moment the link is gone, yields the link's own path.
+SCRIPT_FILE = Path(__file__).resolve()
+ROOT = SCRIPT_FILE.parent.parent
 CORE_DIR = ROOT / "core"
 PROJECTS_DIR = ROOT / "projects"
 APP_TEMPLATES_DIR = ROOT / "templates" / "apps"
@@ -937,7 +940,7 @@ def link_command() -> None:
     command_link.parent.mkdir(parents=True, exist_ok=True)
     if command_link.is_symlink() or not command_link.exists():
         command_link.unlink(missing_ok=True)
-        command_link.symlink_to(Path(__file__).resolve())
+        command_link.symlink_to(SCRIPT_FILE)
     if str(command_link.parent) not in os.environ.get("PATH", "").split(os.pathsep):
         print(f"Add {command_link.parent} to your PATH to run `berth` from anywhere")
 
@@ -945,7 +948,7 @@ def link_command() -> None:
 def set_up_machine() -> None:
     config = load_config()
     CONFIG_FILE.chmod(0o600)
-    Path(__file__).resolve().chmod(0o755)
+    SCRIPT_FILE.chmod(0o755)
     require_docker()
     ensure_registry_login(config)
     ensure_swarm(config["BERTH_NODE_ADDRESS"])
@@ -1028,7 +1031,7 @@ def update_berth() -> None:
 
         # Setup runs as a new process, so it is the code just pulled and not the code that pulled it.
         setup = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "setup"], capture_output=True, text=True
+            [sys.executable, str(SCRIPT_FILE), "setup"], capture_output=True, text=True
         )
         setup_output = (setup.stdout + setup.stderr).strip()
         print(setup_output)
@@ -1059,7 +1062,7 @@ def start_update() -> None:
     started = subprocess.run(
         [
             "systemd-run", "--user", "--unit", UPDATE_UNIT, "--collect", "--quiet",
-            sys.executable, str(Path(__file__).resolve()), "update",
+            sys.executable, str(SCRIPT_FILE), "update",
         ],
         capture_output=True, text=True,
     )
@@ -1189,7 +1192,7 @@ class HookHandler(http.server.BaseHTTPRequestHandler):
             target_lock = self.target_locks.setdefault(label, threading.Lock())
         with target_lock:
             deployed = subprocess.run(
-                [sys.executable, str(Path(__file__).resolve()), "deploy", *names],
+                [sys.executable, str(SCRIPT_FILE), "deploy", *names],
                 capture_output=True, text=True,
             )
         output = (deployed.stdout + deployed.stderr).strip()
