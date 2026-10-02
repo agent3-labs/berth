@@ -113,6 +113,7 @@ UPDATE_DETAIL_LINE_COUNT = 40
 # The shape of the status files. It goes up when a reader written for the old shape would misread the new.
 STATUS_SCHEMA = 1
 SUMMARY_FILE = "summary.json"
+NETWORK_FILE = "network.json"
 EVENTS_FILE = "events.jsonl"
 HISTORY_DIR = "history"
 CUSTOM_DIR = "custom"
@@ -139,6 +140,9 @@ MEMORY_PROBLEM_PERCENT = 95
 CERTIFICATE_WARNING_DAYS = 14
 RECENT_FAILURE_SECONDS = 3600
 RECENT_FAILURE_COUNT_PROBLEM = 3
+# A machine of the private network that has said nothing for this long is worth a warning.
+# A healthy one renews its session about every two minutes.
+NETWORK_QUIET_SECONDS = 300
 # A day and a half: one missed nightly run is a warning by the next afternoon.
 BACKUP_STALE_SECONDS = 36 * 3600
 BACKUPS_TARGET_LABEL = "backups"
@@ -1786,6 +1790,7 @@ def build_node_status(node: dict, report: dict | None, now: datetime, interval_s
     for name_in_report in ("kernel", "uptime_seconds", "cpu", "memory", "disk", "network", "docker", "manager_round_trip_ms"):
         status[name_in_report] = report.get(name_in_report)
     status["containers"] = report.get("containers", [])
+    status["volumes"] = report.get("volumes", [])
     disk, memory = report.get("disk") or {}, report.get("memory") or {}
     if disk.get("total_bytes"):
         disk_used_percent = round(100 - disk["free_bytes"] / disk["total_bytes"] * 100)
@@ -1823,15 +1828,22 @@ def build_backup_status(target: Target, now: datetime) -> dict | None:
         return None
     latest = finished[0]
     summary = read_json_file(latest / BACKUP_OK_FILE) or {}
+    kept = [
+        {"name": backup.name, "at": format_time(read_backup_time(backup)), "size_bytes": read_folder_size_bytes(backup)}
+        for backup in finished
+    ]
     return {
         "last_at": format_time(read_backup_time(latest)),
         "age_seconds": int((now - read_backup_time(latest)).total_seconds()),
         "folder": str(latest.relative_to(ROOT)),
-        "size_bytes": read_folder_size_bytes(latest),
+        "size_bytes": kept[0]["size_bytes"],
         "dumps": summary.get("dumps", []),
         "checked": summary.get("checked", []),
         "volumes": summary.get("volumes", []),
         "kept_count": len(finished),
+        # Every backup still kept, newest first, for a reader that wants to pick one.
+        "kept": kept,
+        "kept_size_bytes": sum(backup["size_bytes"] for backup in kept),
     }
 
 
@@ -1942,6 +1954,11 @@ def build_target_status(
             ).stdout
             properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
             status["last_run"] = {"result": properties.get("Result"), "finished": properties.get("ExecMainExitTimestamp") or None}
+            next_run = subprocess.run(
+                ["systemctl", "--user", "show", target.unit_file.name, "--property", "NextElapseUSecRealtime", "--value"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            status["next_run"] = next_run or None
             if properties.get("Result") not in (None, "", "success"):
                 status["problems"].append(
                     build_problem("problem", "target", target.label, "run-failed", f"its last run failed. See: berth logs {target.label}")
@@ -2021,6 +2038,66 @@ def check_site(domain: str, uses_https: bool) -> dict:
     finally:
         connection.close()
     return site
+
+
+def label_by_target(nodes: list[dict], targets: list[dict]) -> None:
+    """Say, on every container and volume of every node, which target it belongs to.
+
+    A node lists what runs on it by container name. Read that way, nothing says which project
+    and environment a container is part of. The stack it was deployed as does.
+    """
+    targets_by_stack = {target["stack"]: target for target in targets if target.get("stack")}
+    for node in nodes:
+        for item in node.get("containers", []) + node.get("volumes", []):
+            target = targets_by_stack.get(item.get("stack"))
+            if target is None:
+                continue
+            item["target"] = target["label"]
+            item["kind"] = target["kind"]
+            for name in ("project", "env", "app"):
+                if name in target:
+                    item[name] = target[name]
+
+
+def read_network_status(nodes: list[dict]) -> tuple[dict | None, list[dict]]:
+    """The private network between the machines, when it is one Berth knows how to ask.
+
+    Today that is Hawser, asked with `hawser status --json`. With no such network on this
+    machine there is nothing to say, and no file is written.
+    """
+    if shutil.which("hawser") is None:
+        return None, []
+    try:
+        asked = subprocess.run(["hawser", "status", "--json"], capture_output=True, text=True, timeout=COLLECTOR_TIMEOUT_SECONDS)
+        if asked.returncode != 0:
+            raise ValueError((asked.stderr or asked.stdout).strip() or "it failed")
+        report = json.loads(asked.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        subject = "network"
+        return {"kind": "hawser", "error": str(error)}, [
+            build_problem("warning", "network", subject, "network-unknown", f"hawser status could not be read: {error}")
+        ]
+
+    problems = []
+    network = {"kind": "hawser", **report}
+    subject = report.get("network_name") or "network"
+    if not report.get("up"):
+        problems.append(build_problem("problem", "network", subject, "network-down", "the private network is down on the manager"))
+    # A machine and a swarm node are the same computer when they hold the same address.
+    nodes_by_address = {node.get("address"): node for node in nodes}
+    for machine in network.get("machines", []):
+        node = nodes_by_address.get(machine["address"])
+        if node:
+            machine["node"] = node["name"]
+            machine["manager_round_trip_ms"] = node.get("manager_round_trip_ms")
+        if machine["path"] == "self" or machine["state"] != "joined":
+            continue
+        heard = machine.get("heard_seconds_ago")
+        if heard is None or heard > NETWORK_QUIET_SECONDS:
+            heard_note = "has never been heard from" if heard is None else f"was last heard {describe_seconds(heard)} ago"
+            problems.append(build_problem("warning", "network", machine["name"], "machine-quiet", f"it {heard_note} on the private network"))
+    network["problems"] = problems
+    return network, problems
 
 
 def run_custom_collectors() -> tuple[dict[str, dict], list[dict]]:
@@ -2118,6 +2195,8 @@ def write_status(pipelines: dict[str, dict | None] | None = None, writes_history
                 age_note = "it has never been backed up" if age_seconds is None else f"its last backup is {describe_seconds(age_seconds)} old"
                 target["problems"].append(build_problem("warning", "backup", target["label"], "backup-stale", age_note))
 
+    label_by_target(nodes, targets)
+    network, network_problems = read_network_status(nodes)
     custom, custom_problems = run_custom_collectors()
     update = read_update_status()
     berth_problems = []
@@ -2133,7 +2212,8 @@ def write_status(pipelines: dict[str, dict | None] | None = None, writes_history
     }
 
     problems = (
-        [problem for item in nodes + targets + sites for problem in item["problems"]] + custom_problems + berth_problems
+        [problem for item in nodes + targets + sites for problem in item["problems"]]
+        + network_problems + custom_problems + berth_problems
     )
     summary = {
         "problems": problems,
@@ -2148,6 +2228,7 @@ def write_status(pipelines: dict[str, dict | None] | None = None, writes_history
         "targets": [target["label"] for target in targets],
         "sites": [site["domain"] for site in sites],
         "custom": sorted(custom),
+        "has_network": network is not None,
         "interval_seconds": interval_seconds,
     }
 
@@ -2178,6 +2259,10 @@ def write_status(pipelines: dict[str, dict | None] | None = None, writes_history
     for folder, paths in written.items():
         remove_stale_status_files(folder, paths)
     write_status_file("berth.json", berth)
+    if network is None:
+        (STATUS_DIR / NETWORK_FILE).unlink(missing_ok=True)
+    else:
+        write_status_file(NETWORK_FILE, network)
     if writes_history:
         append_history(now, nodes, targets, sites, int(config["STATUS_HISTORY_DAYS"]))
     trim_events()

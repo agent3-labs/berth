@@ -55,7 +55,10 @@ test("an app with no backup cannot be restored, and a core target never is", () 
 test("an app's facts say where it came from and when it was backed up", () => {
   const view = load({ kind: "target", name: "shop prod api" });
   const facts = Object.fromEntries(view.facts.map((fact) => [fact.label, fact]));
-  assert.equal(facts.Domain.href, "https://api.shop.example.com/");
+  assert.deepEqual(facts.Domain.open, { kind: "site", name: "api.shop.example.com" });
+  assert.deepEqual(facts.Project.open, { kind: "project", name: "shop" });
+  assert.deepEqual(facts.Environment.open, { kind: "env", name: "shop/prod" });
+  assert.deepEqual(facts["Runs on"].open, { kind: "node", name: "quay" });
   assert.equal(facts.From.value, "gitlab.example.com/shop/api, branch prod");
   // Kept as the text it is: the page puts it in as text, so the tags stay harmless.
   assert.match(facts.Deployed.value, /^a1b2c3d4 Add <b>refunds<\/b> \(1h ago\)$/);
@@ -93,6 +96,65 @@ test("a node's page shows its containers and six charts", () => {
   assert.equal(view.tables[0].rows.length, 1);
   assert.equal(view.tiles[0].value, "1d 2h");
   assert.equal(view.meters.length, 3);
+});
+
+function text(value) {
+  return value !== null && typeof value === "object" ? value.text : value;
+}
+
+test("a node's containers say which project, environment and app they are part of", () => {
+  const view = load({ kind: "node", name: "quay" });
+  const table = view.tables[0];
+  assert.deepEqual(table.columns.slice(0, 4), ["Project", "Environment", "App", "Container"]);
+  const rows = table.rows.map((row) => row.cells.slice(0, 4).map(text));
+  assert.deepEqual(rows, [
+    ["shop", "prod", "api", "api"],
+    ["shop", "prod", "api", "db"],
+    ["shop", "prod", "web", "web"],
+    ["-", "-", "not Berth's", "ci-runner"],
+  ]);
+  assert.deepEqual(table.rows[0].open, { kind: "target", name: "shop prod api" });
+  assert.equal(table.rows[3].open, undefined);
+});
+
+test("a node's page groups what runs on it by project and environment", () => {
+  const view = load({ kind: "node", name: "quay" });
+  assert.deepEqual(view.cards.map((card) => card.title), ["shop · prod", "Not Berth's"]);
+  assert.deepEqual(view.cards[0].open, { kind: "env", name: "shop/prod" });
+  assert.deepEqual(view.cards[0].items.map((item) => [item.label, item.description]), [["api", "2 containers · 455 MB"], ["web", "1 container · 110 MB"]]);
+  // And how the node's memory divides between the apps, largest first.
+  assert.deepEqual(view.bars[0].rows.map((row) => row.label), ["shop prod api", "shop prod web"]);
+});
+
+test("a project's page adds up its environments", () => {
+  const view = load({ kind: "project", name: "shop" });
+  assert.equal(view.title, "shop");
+  assert.equal(view.state.label, "2 of 3 running");
+  assert.deepEqual(view.cards.map((card) => card.title), ["dev", "prod"]);
+  assert.deepEqual(view.cards[1].open, { kind: "env", name: "shop/prod" });
+  assert.equal(view.tables[0].rows.length, 3);
+  assert.deepEqual(view.tables[0].columns.slice(0, 3), ["Project", "Environment", "App"]);
+  assert.equal(view.problems.length, 1, "only problems of this project's apps");
+});
+
+test("an environment's page holds only that environment", () => {
+  const view = load({ kind: "env", name: "shop/prod" });
+  assert.equal(view.title, "shop · prod");
+  assert.equal(view.state.label, "2 of 2 running");
+  assert.deepEqual(view.tables[0].rows.map((row) => text(row.cells[0])), ["api", "web"]);
+  assert.deepEqual(view.tables[1].rows.map((row) => text(row.cells[0])).sort(), ["api.shop.example.com", "shop.example.com"]);
+  assert.equal(view.tables[2].rows.length, 3, "its three containers, and not the runner");
+  // Memory is known for one of its two apps, so the total says what is known.
+  assert.equal(view.tiles[2].value, "455 MB");
+  assert.deepEqual(view.facts[0].open, { kind: "project", name: "shop" });
+});
+
+test("an environment's chart adds its apps together, and has a gap where one is missing", () => {
+  const view = load({ kind: "env", name: "shop/prod" });
+  // Only one of the two apps has history, so no moment has every part: the sum is not drawn at all.
+  assert.ok(view.charts[1].points.every((point) => point.v === null));
+  const one = load({ kind: "project", name: "nothing" });
+  assert.equal(one.state.label, "gone");
 });
 
 test("something that is no longer there is said to be gone, not shown from memory", () => {

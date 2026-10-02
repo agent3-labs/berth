@@ -73,6 +73,8 @@ function readStatus(statusDir, nowMs) {
     counts: summary.counts || {},
     problems: summary.problems || [],
     berth: readJson(path.join(statusDir, "berth.json")),
+    // The private network between the machines. Null when Berth reports none.
+    network: readJson(path.join(statusDir, "network.json")),
     nodes: readFolder(path.join(statusDir, "nodes")),
     targets: readFolder(path.join(statusDir, "targets")),
     sites: readFolder(path.join(statusDir, "sites")),
@@ -104,6 +106,44 @@ function readEvents(statusDir, limit) {
   return events;
 }
 
+/**
+ * The target a container or a volume belongs to, or undefined when it is not Berth's.
+ *
+ * Berth writes this on each one. An older status folder does not, and there the
+ * stack it was deployed as says the same thing.
+ */
+function findOwner(status, item) {
+  if (item.target) return status.targets.find((target) => target.label === item.target);
+  return item.stack ? status.targets.find((target) => target.stack === item.stack) : undefined;
+}
+
+/** Every container on every node, each with the node it runs on and the target it belongs to. */
+function listContainers(status) {
+  return status.nodes.flatMap((node) => (node.containers || []).map((container) => ({
+    ...container, node: node.name, owner: findOwner(status, container),
+  })));
+}
+
+/** Every volume on every node, each with its node and the target it belongs to. */
+function listVolumes(status) {
+  return status.nodes.flatMap((node) => (node.volumes || []).map((volume) => ({
+    ...volume, node: node.name, owner: findOwner(status, volume),
+  })));
+}
+
+/** The apps as [{project, environments: [{env, targets}]}], in the order Berth lists them. */
+function groupApps(status) {
+  const projects = [];
+  for (const target of status.targets.filter((candidate) => candidate.kind === "app")) {
+    let project = projects.find((candidate) => candidate.project === target.project);
+    if (!project) projects.push((project = { project: target.project, environments: [] }));
+    let environment = project.environments.find((candidate) => candidate.env === target.env);
+    if (!environment) project.environments.push((environment = { env: target.env, targets: [] }));
+    environment.targets.push(target);
+  }
+  return projects;
+}
+
 /** The problems that concern one node, target or site. */
 function findProblems(status, subject) {
   return status.problems.filter((problem) => problem.subject === subject);
@@ -116,4 +156,4 @@ function worstLevel(problems) {
   return "ok";
 }
 
-module.exports = { readStatus, readEvents, findProblems, worstLevel, SCHEMA };
+module.exports = { readStatus, readEvents, findProblems, worstLevel, findOwner, listContainers, listVolumes, groupApps, SCHEMA };

@@ -11,7 +11,9 @@
 "use strict";
 
 const { formatBytes, formatPercent, formatMilliseconds, formatDuration, formatAge } = require("../media/format.js");
-const { findProblems, worstLevel } = require("./model.js");
+const { findProblems, worstLevel, findOwner, groupApps } = require("./model.js");
+const { openOfProblem } = require("./blocks.js");
+const { VIEWS } = require("./views.js");
 
 const EVENT_COUNT_SHOWN = 30;
 
@@ -25,6 +27,42 @@ function describeProblems(problems) {
 function buildMark(problems, quietIcon) {
   const level = worstLevel(problems);
   return level === "ok" ? { icon: quietIcon || "pass", tone: "ok" } : { icon: LEVEL_ICONS[level], tone: level };
+}
+
+/** What runs on a node, as the tree is organised everywhere else: project and environment, then app. */
+function buildNodeChildren(status, node) {
+  const containers = (node.containers || []).map((container) => ({ ...container, owner: findOwner(status, container) }));
+  const owners = [...new Set(containers.map((container) => container.owner).filter(Boolean))];
+  const describe = (target) => {
+    const own = containers.filter((container) => container.owner === target);
+    return `${own.length} container${own.length === 1 ? "" : "s"} · ${formatBytes(own.reduce((sum, container) => sum + (container.memory_bytes || 0), 0))}`;
+  };
+  const toItem = (target, label) => ({
+    id: `on:${node.name}:${target.label}`, label, description: describe(target),
+    ...buildMark(findProblems(status, target.label)), open: { kind: "target", name: target.label },
+  });
+  const children = groupApps({ targets: owners }).flatMap((project) => project.environments.map((environment) => ({
+    id: `on:${node.name}:env:${project.project}/${environment.env}`,
+    label: `${project.project} · ${environment.env}`,
+    description: `${environment.targets.length} app${environment.targets.length === 1 ? "" : "s"}`,
+    icon: "layers", tone: "muted", expanded: false,
+    children: environment.targets.map((target) => toItem(target, target.app)),
+  })));
+  const core = owners.filter((owner) => owner.kind === "core");
+  if (core.length) {
+    children.push({
+      id: `on:${node.name}:core`, label: "Berth's own", description: String(core.length), icon: "gear", tone: "muted", expanded: false,
+      children: core.map((target) => toItem(target, target.label)),
+    });
+  }
+  const strangers = containers.filter((container) => !container.owner);
+  if (strangers.length) {
+    children.push({
+      id: `on:${node.name}:others`, label: "Not Berth's", description: String(strangers.length), icon: "question", tone: "muted", expanded: false,
+      children: strangers.map((container) => ({ id: `on:${node.name}:other:${container.name}`, label: container.name, description: formatBytes(container.memory_bytes), icon: "circle-outline", tone: "muted" })),
+    });
+  }
+  return children;
 }
 
 function buildNodeItem(status, node) {
@@ -41,6 +79,8 @@ function buildNodeItem(status, node) {
     ...buildMark(problems, "server"),
     context: "node",
     open: { kind: "node", name: node.name },
+    expanded: false,
+    children: buildNodeChildren(status, node),
   };
 }
 
@@ -99,6 +139,7 @@ function buildAppGroups(status) {
         description: `${targets.filter((target) => target.state === "running").length} of ${targets.length} running`,
         ...buildMark(problems, "layers"),
         expanded: true,
+        open: { kind: "env", name: `${project}/${env}` },
         children: targets.map((target) => buildTargetItem(status, target)),
       };
     });
@@ -108,6 +149,7 @@ function buildAppGroups(status) {
       icon: "folder",
       tone: "muted",
       expanded: true,
+      open: { kind: "project", name: project },
       children: environmentItems,
     };
   });
@@ -168,9 +210,17 @@ function buildTree(status, events, nowMs) {
       tooltip: `${problem.level}: ${problem.message}`,
       icon: LEVEL_ICONS[problem.level],
       tone: problem.level,
-      open: { kind: problem.kind === "site" ? "site" : problem.kind === "node" ? "node" : "target", name: problem.subject },
+      open: openOfProblem(problem),
     })), true));
   }
+  // The pages that look across everything. The network is listed only where Berth reports one.
+  const views = [
+    { id: "view:overview", label: "Overview", icon: "dashboard", tone: "muted", open: { kind: "overview", name: "" } },
+    ...VIEWS.filter((entry) => entry.id !== "network" || status.network).map((entry) => ({
+      id: `view:${entry.id}`, label: entry.label, icon: entry.icon, tone: "muted", open: { kind: "view", name: entry.id },
+    })),
+  ];
+  items.push({ id: "views", label: "Views", icon: "eye", tone: "muted", expanded: true, children: views });
   items.push(buildSection("nodes", "Nodes", "server-environment", status.nodes.map((node) => buildNodeItem(status, node)), true));
   items.push({ ...buildSection("apps", "Apps", "package", buildAppGroups(status), true), description: String(status.targets.filter((target) => target.kind === "app").length) });
   items.push(buildSection("core", "Core", "gear", status.targets.filter((target) => target.kind === "core").map((target) => buildTargetItem(status, target)), false));

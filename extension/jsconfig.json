@@ -2,12 +2,22 @@
   "compilerOptions": {
     "module": "commonjs",
     "target": "es2022",
-    "lib": ["es2022", "dom"],
+    "lib": [
+      "es2022",
+      "dom"
+    ],
     "checkJs": true,
     "noEmit": true,
     "strict": false,
     "skipLibCheck": true,
-    "types": ["node", "vscode"]
+    "types": [
+      "node",
+      "vscode"
+    ],
+    "resolveJsonModule": true
   },
-  "include": ["src/**/*.js", "media/**/*.js"]
+  "include": [
+    "src/**/*.js",
+    "media/**/*.js"
+  ]
 }

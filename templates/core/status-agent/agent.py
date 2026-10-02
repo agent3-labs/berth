@@ -24,6 +24,9 @@ from datetime import datetime, timezone
 DOCKER_SOCKET = "/var/run/docker.sock"
 HOST_ROOT = "/host"
 REQUEST_TIMEOUT_SECONDS = 10
+# Measuring every volume walks its files, so it is done now and then, not every round.
+VOLUME_TIMEOUT_SECONDS = 120
+VOLUME_REFRESH_SECONDS = 600
 # Interfaces that are Docker's own plumbing, not the machine's links.
 INTERNAL_INTERFACE_PREFIXES = ("lo", "veth", "br-", "docker", "vx-")
 STACK_LABEL = "com.docker.stack.namespace"
@@ -38,12 +41,13 @@ class DockerConnection(http.client.HTTPConnection):
 
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(REQUEST_TIMEOUT_SECONDS)
+        self.sock.settimeout(self.timeout)
         self.sock.connect(DOCKER_SOCKET)
 
 
-def read_docker(path):
+def read_docker(path, timeout_seconds=REQUEST_TIMEOUT_SECONDS):
     connection = DockerConnection()
+    connection.timeout = timeout_seconds
     try:
         connection.request("GET", path)
         response = connection.getresponse()
@@ -146,6 +150,20 @@ def read_containers(earlier_cpu):
     return sorted(containers, key=lambda entry: entry["name"])
 
 
+def read_volumes():
+    """Every volume on the node with the space it takes and the stack it belongs to."""
+    volumes = []
+    for volume in read_docker("/system/df?type=volume", VOLUME_TIMEOUT_SECONDS).get("Volumes") or []:
+        usage = volume.get("UsageData") or {}
+        volumes.append({
+            "name": volume["Name"],
+            "stack": (volume.get("Labels") or {}).get(STACK_LABEL),
+            "size_bytes": usage.get("Size") if usage.get("Size", -1) >= 0 else None,
+            "in_use": usage.get("RefCount", 0) > 0,
+        })
+    return sorted(volumes, key=lambda volume: volume["name"])
+
+
 def post_report(url, token, report):
     request = urllib.request.Request(
         url, data=json.dumps(report).encode(), method="POST",
@@ -169,6 +187,7 @@ def main():
     earlier_container_cpu = {}
     read_containers(earlier_container_cpu)
     manager_round_trip_ms = None
+    volumes, volumes_read_at = None, 0.0
 
     while True:
         time.sleep(interval_seconds)
@@ -179,6 +198,12 @@ def main():
             load = read_lines("/proc/loadavg")[0].split()
             uptime_seconds = int(float(read_lines("/proc/uptime")[0].split()[0]))
             version = read_docker("/version")
+            if volumes is None or moment - volumes_read_at >= VOLUME_REFRESH_SECONDS:
+                volumes_read_at = moment
+                try:
+                    volumes = read_volumes()
+                except Exception as error:  # Sizes are worth having, not worth losing the report over.
+                    print(f"status agent: volumes: {type(error).__name__}: {error}", flush=True)
             report = {
                 "node": node_name,
                 "reported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -198,6 +223,7 @@ def main():
                 },
                 "docker": {"version": version.get("Version")},
                 "containers": read_containers(earlier_container_cpu),
+                "volumes": volumes or [],
                 # How long the last report took to reach the manager and be answered.
                 "manager_round_trip_ms": manager_round_trip_ms,
             }

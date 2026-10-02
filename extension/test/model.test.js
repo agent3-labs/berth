@@ -47,7 +47,7 @@ test("a file caught half written is skipped, and the rest is still shown", () =>
 
 test("events come newest first, and a broken line is skipped", () => {
   const events = readEvents(buildStatusDir(), 10);
-  assert.equal(events.length, 2);
+  assert.equal(events.length, 3);
   assert.equal(events[0].level, "problem");
   assert.equal(events[1].kind, "deploy");
   assert.equal(readEvents(buildStatusDir(), 1).length, 1);

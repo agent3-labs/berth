@@ -1,8 +1,8 @@
 {
   "name": "dashboard",
   "displayName": "Berth",
-  "description": "A view of the status folder Berth writes: every node, app and site, what is wrong right now, and buttons that run berth commands.",
-  "version": "0.1.0",
+  "description": "A view of the status folder Berth writes: every node, project, app and site, the network between the machines, what is wrong right now, and buttons that run berth commands.",
+  "version": "0.2.0",
   "publisher": "berth",
   "license": "UNLICENSED",
   "private": true,
@@ -39,38 +39,148 @@
       ]
     },
     "commands": [
-      { "command": "berth.openOverview", "title": "Open the Overview", "category": "Berth", "icon": "$(dashboard)" },
-      { "command": "berth.refresh", "title": "Refresh Now", "category": "Berth", "icon": "$(refresh)" },
-      { "command": "berth.deploy", "title": "Deploy", "category": "Berth", "icon": "$(rocket)" },
-      { "command": "berth.restart", "title": "Restart", "category": "Berth", "icon": "$(debug-restart)" },
-      { "command": "berth.stop", "title": "Stop…", "category": "Berth" },
-      { "command": "berth.backup", "title": "Back Up Now", "category": "Berth" },
-      { "command": "berth.restore", "title": "Restore…", "category": "Berth" },
-      { "command": "berth.logs", "title": "Show Logs", "category": "Berth", "icon": "$(output)" },
-      { "command": "berth.openSite", "title": "Open in the Browser", "category": "Berth", "icon": "$(link-external)" },
-      { "command": "berth.openStatusFile", "title": "Open Its Status File", "category": "Berth" },
-      { "command": "berth.open", "title": "Show", "category": "Berth" }
+      {
+        "command": "berth.openOverview",
+        "title": "Open the Overview",
+        "category": "Berth",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "berth.openView",
+        "title": "Open a View\u2026",
+        "category": "Berth",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "berth.refresh",
+        "title": "Refresh Now",
+        "category": "Berth",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "berth.deploy",
+        "title": "Deploy",
+        "category": "Berth",
+        "icon": "$(rocket)"
+      },
+      {
+        "command": "berth.restart",
+        "title": "Restart",
+        "category": "Berth",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "berth.stop",
+        "title": "Stop\u2026",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.backup",
+        "title": "Back Up Now",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.restore",
+        "title": "Restore\u2026",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.logs",
+        "title": "Show Logs",
+        "category": "Berth",
+        "icon": "$(output)"
+      },
+      {
+        "command": "berth.openSite",
+        "title": "Open in the Browser",
+        "category": "Berth",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "berth.openStatusFile",
+        "title": "Open Its Status File",
+        "category": "Berth"
+      },
+      {
+        "command": "berth.open",
+        "title": "Show",
+        "category": "Berth"
+      }
     ],
     "menus": {
       "commandPalette": [
-        { "command": "berth.open", "when": "false" },
-        { "command": "berth.openSite", "when": "false" }
+        {
+          "command": "berth.open",
+          "when": "false"
+        },
+        {
+          "command": "berth.openSite",
+          "when": "false"
+        }
       ],
       "view/title": [
-        { "command": "berth.openOverview", "when": "view == berth.tree", "group": "navigation@1" },
-        { "command": "berth.refresh", "when": "view == berth.tree", "group": "navigation@2" }
+        {
+          "command": "berth.openOverview",
+          "when": "view == berth.tree",
+          "group": "navigation@1"
+        },
+        {
+          "command": "berth.refresh",
+          "when": "view == berth.tree",
+          "group": "navigation@2"
+        }
       ],
       "view/item/context": [
-        { "command": "berth.logs", "when": "view == berth.tree && viewItem =~ /^target\\./", "group": "inline@1" },
-        { "command": "berth.deploy", "when": "view == berth.tree && viewItem =~ /^target\\./", "group": "1_run@1" },
-        { "command": "berth.restart", "when": "view == berth.tree && viewItem =~ /^target\\..*\\.started\\./", "group": "1_run@2" },
-        { "command": "berth.logs", "when": "view == berth.tree && viewItem =~ /^target\\./", "group": "1_run@3" },
-        { "command": "berth.backup", "when": "view == berth.tree && viewItem =~ /^target\\./", "group": "2_data@1" },
-        { "command": "berth.restore", "when": "view == berth.tree && viewItem =~ /^target\\.app\\..*\\.backedup$/", "group": "2_data@2" },
-        { "command": "berth.stop", "when": "view == berth.tree && viewItem =~ /^target\\..*\\.started\\./", "group": "3_stop@1" },
-        { "command": "berth.openSite", "when": "view == berth.tree && viewItem == site", "group": "inline@1" },
-        { "command": "berth.openSite", "when": "view == berth.tree && viewItem == site", "group": "1_run@1" },
-        { "command": "berth.openStatusFile", "when": "view == berth.tree && viewItem =~ /^(target\\.|node$|site$)/", "group": "9_file@1" }
+        {
+          "command": "berth.logs",
+          "when": "view == berth.tree && viewItem =~ /^target\\./",
+          "group": "inline@1"
+        },
+        {
+          "command": "berth.deploy",
+          "when": "view == berth.tree && viewItem =~ /^target\\./",
+          "group": "1_run@1"
+        },
+        {
+          "command": "berth.restart",
+          "when": "view == berth.tree && viewItem =~ /^target\\..*\\.started\\./",
+          "group": "1_run@2"
+        },
+        {
+          "command": "berth.logs",
+          "when": "view == berth.tree && viewItem =~ /^target\\./",
+          "group": "1_run@3"
+        },
+        {
+          "command": "berth.backup",
+          "when": "view == berth.tree && viewItem =~ /^target\\./",
+          "group": "2_data@1"
+        },
+        {
+          "command": "berth.restore",
+          "when": "view == berth.tree && viewItem =~ /^target\\.app\\..*\\.backedup$/",
+          "group": "2_data@2"
+        },
+        {
+          "command": "berth.stop",
+          "when": "view == berth.tree && viewItem =~ /^target\\..*\\.started\\./",
+          "group": "3_stop@1"
+        },
+        {
+          "command": "berth.openSite",
+          "when": "view == berth.tree && viewItem == site",
+          "group": "inline@1"
+        },
+        {
+          "command": "berth.openSite",
+          "when": "view == berth.tree && viewItem == site",
+          "group": "1_run@1"
+        },
+        {
+          "command": "berth.openStatusFile",
+          "when": "view == berth.tree && viewItem =~ /^(target\\.|node$|site$)/",
+          "group": "9_file@1"
+        }
       ]
     },
     "configuration": {

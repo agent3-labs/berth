@@ -153,6 +153,34 @@ test("stop asks first, and does nothing unless the answer is Stop", async (t) =>
   assert.deepEqual(made.terminals[0].sent, ["berth stop shop prod api"]);
 });
 
+test("backing up everything and updating Berth run their commands, and the update asks first", async (t) => {
+  const { made } = loadExtension(buildStatusDir());
+  t.after(made.dispose);
+  made.commands.get("berth.openOverview")();
+  const panel = made.panels[0];
+  await panel.receive({ type: "action", command: "backupAll" });
+  assert.deepEqual(made.terminals[0].sent, ["berth backup --all"]);
+  made.answer = undefined;
+  await panel.receive({ type: "action", command: "update" });
+  assert.equal(made.terminals.length, 1, "dismissing the question must not update anything");
+  made.answer = "Update";
+  await panel.receive({ type: "action", command: "update" });
+  assert.deepEqual(made.terminals[1].sent, ["berth update"]);
+});
+
+test("a view can be opened from the palette, and a project or environment from the tree", async (t) => {
+  const { made } = loadExtension(buildStatusDir());
+  t.after(made.dispose);
+  await made.commands.get("berth.openView")();
+  assert.equal(made.panels[0].posted.at(-1).view.isOverview, true, "the first choice is the overview");
+  made.commands.get("berth.open")({ kind: "view", name: "network" });
+  assert.equal(made.panels[0].posted.at(-1).view.title, "Network");
+  made.commands.get("berth.open")({ kind: "env", name: "shop/prod" });
+  assert.equal(made.panels[0].posted.at(-1).view.title, "shop · prod");
+  made.commands.get("berth.open")({ kind: "project", name: "shop" });
+  assert.equal(made.panels[0].posted.at(-1).view.title, "shop");
+});
+
 test("a command run from the palette asks which target", async (t) => {
   const { made } = loadExtension(buildStatusDir());
   t.after(made.dispose);

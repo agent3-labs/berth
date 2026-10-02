@@ -520,8 +520,9 @@ more.
 | File | What it holds |
 |---|---|
 | `summary.json` | What is wrong right now, and the counts. Written last in each round, so it is the one file to watch |
-| `nodes/<node>.json` | A node's processor, memory, disk, network, kernel, uptime, its place in the swarm, and every container on it with what each uses |
-| `targets/<project>/<env>/<app>.json` | An app: state, nodes, domains, each service with its image, containers wanted and running, processor and memory, the commit deployed, the latest pipeline, the last backup |
+| `nodes/<node>.json` | A node's processor, memory, disk, network, kernel, uptime, its place in the swarm, every container on it with what each uses, and every volume with its size. Each container and volume names the target, project and environment it belongs to |
+| `network.json` | The private network between the machines: each machine, how it is reached, when it was last heard, and the swarm node it is. Written when `hawser` is installed on the manager |
+| `targets/<project>/<env>/<app>.json` | An app: state, nodes, domains, each service with its image, containers wanted and running, processor and memory, the commit deployed, the latest pipeline, the last backup and every backup kept |
 | `targets/core/<name>.json` | The same for a core target |
 | `sites/<domain>.json` | Whether the domain answers, how fast, and when its certificate expires |
 | `berth.json` | Berth's own branch, commit and last update |
@@ -543,8 +544,9 @@ it changes nothing.
 **What counts as a problem.** A target with fewer containers running than
 wanted, a service that keeps failing, a failed health check, a domain that
 does not answer, a certificate within 14 days of expiring, a disk 90% full, a
-node the swarm has lost or that stopped reporting, a backup older than a day
-and a half, a failed pipeline, a failed update. Each is in `summary.json`
+node the swarm has lost or that stopped reporting, a machine gone quiet on
+the private network, a backup older than a day and a half, a failed pipeline,
+a failed update. Each is in `summary.json`
 while it lasts and in `events.jsonl` when it starts and when it ends.
 
 **Asking for a round now.** `berth refresh` rewrites the folder at once.
@@ -559,9 +561,11 @@ History older than `STATUS_HISTORY_DAYS` is deleted.
 ## The extension
 
 `extension/` is a VS Code extension that shows the status folder: a Berth
-icon in the side bar with every node, app and site, a status bar item that
-says "all good" or how many problems there are, a page with charts for each
-thing, and buttons that run `berth` commands in a terminal. It reads the
+icon in the side bar with every node, project, app and site, a status bar item
+that says "all good" or how many problems there are, a page with charts for
+each thing, views across everything (the network, what runs where, containers,
+storage, backups, deployments, sites, events), and buttons that run `berth`
+commands in a terminal. It reads the
 status folder and never writes to it. Its own README says more.
 
 Setup installs it into the code-server it runs, so a new server has it with no

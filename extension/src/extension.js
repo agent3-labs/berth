@@ -16,13 +16,15 @@ const vscode = require("vscode");
 const { readStatus, readEvents } = require("./model.js");
 const { buildTree, buildStatusBar } = require("./tree.js");
 const { buildView, RANGES } = require("./view.js");
+const { VIEWS } = require("./views.js");
+const { openOfProblem } = require("./blocks.js");
 
 const TREE_VIEW_ID = "berth.tree";
 /** Berth writes many files in a round. Wait for the burst to end before redrawing. */
 const REDRAW_DELAY_MS = 400;
 /** How often ages are reworded and staleness is checked, with no file changing. */
 const CLOCK_INTERVAL_MS = 15000;
-const EVENT_COUNT_READ = 200;
+const EVENT_COUNT_READ = 500;
 
 const TONE_COLORS = {
   ok: "testing.iconPassed",
@@ -124,9 +126,8 @@ class Dashboard {
     if (this.events.length) this.newestEventAt = this.events[0].at;
     if (!vscode.workspace.getConfiguration("berth").get("notifyOnProblems", true)) return;
     for (const event of fresh.filter((candidate) => candidate.level === "problem").reverse()) {
-      const kind = event.kind === "site" ? "site" : event.kind === "node" ? "node" : "target";
       vscode.window.showWarningMessage(`${event.subject}: ${event.message}`, "Show").then((choice) => {
-        if (choice === "Show") this.openPage({ kind, name: event.subject });
+        if (choice === "Show") this.openPage(openOfProblem(event));
       });
     }
   }
@@ -251,6 +252,13 @@ class Dashboard {
 
   async runAction(command, given) {
     if (command === "refresh") return this.runBerth(["refresh"]);
+    if (command === "backupAll") return this.runBerth(["backup", "--all"]);
+    if (command === "update") {
+      const choice = await vscode.window.showWarningMessage(
+        "Update Berth now?", { modal: true, detail: "It pulls the branch this folder follows and runs setup again. A merge to that branch already does this by itself." }, "Update",
+      );
+      return choice === "Update" ? this.runBerth(["update"]) : undefined;
+    }
     if (command === "openSite") return vscode.env.openExternal(vscode.Uri.parse(given));
     if (command === "openTarget") return this.openPage({ kind: "target", name: given });
 
@@ -285,6 +293,11 @@ function activate(context) {
   dashboard.start();
   const register = (name, run) => context.subscriptions.push(vscode.commands.registerCommand(name, run));
   register("berth.openOverview", () => dashboard.openPage({ kind: "overview", name: "" }));
+  register("berth.openView", async () => {
+    const choices = [{ label: "Overview", selection: { kind: "overview", name: "" } }, ...VIEWS.map((entry) => ({ label: entry.label, selection: { kind: "view", name: entry.id } }))];
+    const picked = await vscode.window.showQuickPick(choices, { placeHolder: "Show which view?" });
+    if (picked) dashboard.openPage(picked.selection);
+  });
   register("berth.open", (selection) => dashboard.openPage(selection));
   register("berth.refresh", () => dashboard.runAction("refresh"));
   for (const command of ["deploy", "restart", "stop", "backup", "restore", "logs"]) {

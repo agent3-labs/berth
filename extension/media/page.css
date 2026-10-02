@@ -442,3 +442,199 @@ pre.raw {
   overflow: auto;
   font-family: var(--vscode-editor-font-family, monospace);
 }
+
+/* The other pages, listed on the overview. */
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 14px;
+}
+
+.links-label {
+  color: var(--text-secondary);
+}
+
+/* The network as a picture: the coordinator on the left, a line to each machine. */
+.diagram {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 16px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+}
+
+.machine {
+  flex: none;
+  min-width: 170px;
+  padding: 10px 12px;
+  border: 1px solid var(--text-secondary);
+  border-radius: 6px;
+}
+
+.machine-name {
+  font-weight: 600;
+}
+
+.machine-role,
+.machine-line {
+  color: var(--text-secondary);
+}
+
+.spokes {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 320px;
+}
+
+.spoke {
+  display: flex;
+  align-items: center;
+}
+
+.spoke-link {
+  flex: 1;
+  min-width: 150px;
+}
+
+.spoke-label {
+  justify-content: center;
+  width: 100%;
+  padding: 0 10px 4px;
+  font-weight: 400;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.spoke-line {
+  border-top: 2px solid var(--text-muted);
+}
+
+.cards {
+  display: grid;
+  margin-top: 20px;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.card {
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+}
+
+.card-note {
+  color: var(--text-secondary);
+}
+
+.card-subtitle {
+  margin-top: 2px;
+}
+
+.card-section {
+  display: block;
+  margin-top: 12px;
+  font-weight: 600;
+}
+
+.card-items {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.card-items li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 2px 0;
+}
+
+.card-items .card-note {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Bars: thin, one colour, square at the baseline and rounded at the end that carries the amount. */
+.bars {
+  display: grid;
+  gap: 6px;
+  max-width: 760px;
+}
+
+.bar-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 34%) 1fr;
+  gap: 12px;
+  align-items: center;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+
+.bar-row:hover,
+.bar-row:focus-within {
+  background: var(--wash);
+}
+
+.bar-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bar-track {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.bar {
+  flex: none;
+  height: 12px;
+  border-radius: 0 4px 4px 0;
+  background: var(--series-1);
+}
+
+.bar-row:hover .bar {
+  filter: brightness(1.15);
+}
+
+.bar-value {
+  flex: none;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bar-track .bar {
+  max-width: calc(100% - 80px);
+}
+
+.table-filters {
+  margin: 0 0 8px;
+}
+
+.sort {
+  padding: 0;
+  border: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: none;
+  white-space: nowrap;
+}
+
+.sort:hover,
+.sort:focus-visible {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.row-state {
+  font-weight: 400;
+}

@@ -20,14 +20,45 @@ function find(tree, id) {
   return undefined;
 }
 
-test("the side bar lists problems first, then nodes, apps, core, sites, more and events", () => {
+test("the side bar lists problems first, then the views, nodes, apps, core, sites, more and events", () => {
   const { tree } = loadTree();
-  assert.deepEqual(tree.map((node) => node.id), ["problems", "nodes", "apps", "core", "sites", "custom", "events"]);
+  assert.deepEqual(tree.map((node) => node.id), ["problems", "views", "nodes", "apps", "core", "sites", "custom", "events"]);
 });
 
 test("with nothing wrong there is no problems section", () => {
   const { tree } = loadTree({ problems: [] });
-  assert.equal(tree[0].id, "nodes");
+  assert.equal(tree[0].id, "views");
+});
+
+test("every view is one click away, and each opens its own page", () => {
+  const { tree } = loadTree();
+  const views = find(tree, "views").children;
+  assert.deepEqual(views.map((view) => view.label), [
+    "Overview", "Network", "What runs where", "Containers", "Storage", "Backups", "Deployments", "Sites", "Events", "Berth itself",
+  ]);
+  assert.deepEqual(views[0].open, { kind: "overview", name: "" });
+  assert.deepEqual(views[1].open, { kind: "view", name: "network" });
+});
+
+test("a project and an environment each open a page of their own", () => {
+  const { tree } = loadTree();
+  assert.deepEqual(find(tree, "project:shop").open, { kind: "project", name: "shop" });
+  assert.deepEqual(find(tree, "env:shop/prod").open, { kind: "env", name: "shop/prod" });
+});
+
+test("a node opens to the projects and apps that run on it", () => {
+  const { tree } = loadTree();
+  const quay = find(tree, "node:quay");
+  assert.deepEqual(quay.children.map((child) => child.label), ["shop · prod", "Not Berth's"]);
+  const apps = quay.children[0].children;
+  assert.deepEqual(apps.map((app) => app.label), ["api", "web"]);
+  // Two containers of one app are one line, with what they use together.
+  assert.equal(apps[0].description, "2 containers · 455 MB");
+  assert.deepEqual(apps[0].open, { kind: "target", name: "shop prod api" });
+  // The one whose container carries no target label is still placed, by its stack.
+  assert.equal(apps[1].description, "1 container · 110 MB");
+  assert.deepEqual(quay.children[1].children.map((child) => child.label), ["ci-runner"]);
+  assert.deepEqual(find(tree, "node:harbour").children.map((child) => child.label), ["Berth's own"]);
 });
 
 test("a problem opens the thing it concerns", () => {
@@ -129,7 +160,7 @@ test("the status bar counts problems before warnings, and says all good when the
 test("recent events are listed newest first with their age", () => {
   const { tree } = loadTree();
   const events = find(tree, "events").children;
-  assert.equal(events.length, 2);
+  assert.equal(events.length, 3);
   assert.equal(events[0].description, "10m ago");
   assert.equal(events[0].tone, "problem");
 });

@@ -26,6 +26,11 @@
 
   /** Charts the reader switched to their table, kept across redraws. */
   const chartsShownAsTables = new Set();
+  /** How the reader sorted and filtered each table, by the table's title, kept across redraws. */
+  const tableSorts = new Map();
+  const tableFilters = new Map();
+  /** A bar chart shows this many rows before it says how many more there are. */
+  const BAR_ROW_MAX = 12;
   let currentView = null;
 
   function el(tag, className, text) {
@@ -103,6 +108,107 @@
       }
       page.append(actions);
     }
+
+    if (view.links && view.links.length) {
+      const links = el("div", "links");
+      links.append(el("span", "links-label", "Views"));
+      for (const link of view.links) links.append(openButton(link.label, link.open, "link"));
+      page.append(links);
+    }
+  }
+
+  /** A machine of the network: its name, what it is, and a few lines about it. */
+  function drawMachine(machine, className) {
+    const box = el("div", `machine ${className || ""}`);
+    box.append(machine.open ? openButton(machine.name, machine.open, "link machine-name") : el("div", "machine-name", machine.name));
+    box.append(el("div", "machine-role", machine.role));
+    for (const line of machine.lines) box.append(el("div", "machine-line", line));
+    return box;
+  }
+
+  /** The network as a picture: the coordinator, and a line to every machine saying how it is reached. */
+  function drawDiagram(page, diagram) {
+    if (!diagram) return;
+    page.append(el("h2", null, diagram.title));
+    const frame = el("div", "diagram");
+    frame.append(drawMachine(diagram.hub, "hub"));
+    const spokes = el("div", "spokes");
+    for (const spoke of diagram.spokes) {
+      const row = el("div", "spoke");
+      const link = el("div", "spoke-link");
+      const label = el("div", "state spoke-label");
+      // The words carry the link's state. The icon repeats it; the line itself stays plain.
+      label.append(icon(spoke.link.level), el("span", null, spoke.link.label));
+      link.append(label, el("div", "spoke-line"));
+      row.append(link, drawMachine(spoke));
+      spokes.append(row);
+    }
+    if (!diagram.spokes.length) spokes.append(el("div", "chart-empty", "No other machine has joined yet."));
+    frame.append(spokes);
+    page.append(frame);
+  }
+
+  function drawCardItems(card, items) {
+    const list = el("ul", "card-items");
+    for (const item of items) {
+      const line = el("li");
+      line.append(icon(item.level || "muted"));
+      line.append(item.open ? openButton(item.label, item.open) : el("span", null, item.label));
+      if (item.description) line.append(el("span", "card-note", item.description));
+      list.append(line);
+    }
+    card.append(list);
+  }
+
+  /** Things grouped into cards: a node with the projects on it, a project with its environments. */
+  function drawCards(page, view) {
+    if (!view.cards || !view.cards.length) return;
+    if (view.cardsTitle) page.append(el("h2", null, view.cardsTitle));
+    const grid = el("div", "cards");
+    for (const card of view.cards) {
+      const node = el("div", "card");
+      const head = el("div", "state");
+      if (card.level && card.level !== "ok") head.append(icon(card.level));
+      head.append(card.open ? openButton(card.title, card.open, "link group-title") : el("span", "group-title", card.title));
+      node.append(head);
+      if (card.subtitle) node.append(el("div", "card-note card-subtitle", card.subtitle));
+      if (card.items) drawCardItems(node, card.items);
+      for (const section of card.sections || []) {
+        if (section.title) {
+          node.append(section.open ? openButton(section.title, section.open, "link card-section") : el("div", "card-section", section.title));
+        }
+        drawCardItems(node, section.items);
+      }
+      grid.append(node);
+    }
+    page.append(grid);
+  }
+
+  /**
+   * Amounts side by side as bars: thin, one colour, growing from one baseline,
+   * each with its value at its tip. Hovering or focusing a row reads it out.
+   */
+  function drawBars(page, bars) {
+    for (const chart of bars || []) {
+      if (!chart.rows.length) continue;
+      page.append(el("h2", null, chart.title));
+      const largest = Math.max(...chart.rows.map((row) => row.value), 1);
+      const list = el("div", "bars");
+      for (const row of chart.rows.slice(0, BAR_ROW_MAX)) {
+        const value = formatValue(row.value, chart.unit);
+        const line = el("div", "bar-row");
+        line.title = `${row.label}: ${value}`;
+        line.append(row.open ? openButton(row.label, row.open, "link bar-label") : el("span", "bar-label", row.label));
+        const track = el("div", "bar-track");
+        const bar = el("div", "bar");
+        bar.style.width = `${Math.max((row.value / largest) * 100, 0.5)}%`;
+        track.append(bar, el("span", "bar-value", value));
+        line.append(track);
+        list.append(line);
+      }
+      page.append(list);
+      if (chart.rows.length > BAR_ROW_MAX) page.append(el("div", "card-note", `and ${chart.rows.length - BAR_ROW_MAX} smaller`));
+    }
   }
 
   function drawTiles(page, tiles) {
@@ -140,7 +246,7 @@
 
   function drawGroups(page, view) {
     if (view.groups && view.groups.length) {
-      page.append(el("h2", null, "Nodes"));
+      page.append(el("h2", null, view.groupsTitle || "Nodes"));
       const grid = el("div", "groups");
       for (const group of view.groups) {
         const card = el("div", "group");
@@ -164,7 +270,9 @@
     const list = el("dl", "facts");
     for (const fact of facts) {
       const value = el("dd");
-      if (fact.href) {
+      if (fact.open) {
+        value.append(openButton(fact.value, fact.open));
+      } else if (fact.href) {
         const link = el("button", "link", fact.value);
         link.type = "button";
         link.addEventListener("click", () => vscode.postMessage({ type: "action", command: "openSite", target: fact.href }));
@@ -385,28 +493,96 @@
     for (const chart of view.charts) drawChart(grid, chart, redraw);
   }
 
-  function drawTables(page, tables) {
+  function cellText(cell) {
+    return cell !== null && typeof cell === "object" ? cell.text : cell;
+  }
+
+  function cellSortValue(cell) {
+    return cell !== null && typeof cell === "object" ? cell.sort : String(cell).toLowerCase();
+  }
+
+  function drawTables(page, tables, redraw) {
     for (const table of tables || []) {
       if (!table.rows.length) continue;
       page.append(el("h2", null, table.title));
+
+      // Filters sit in one row above the table they narrow.
+      const filter = tableFilters.get(table.title) || null;
+      if (table.filters && table.filters.length) {
+        const row = el("div", "ranges table-filters");
+        row.setAttribute("role", "group");
+        row.setAttribute("aria-label", `Which rows of ${table.title} to show`);
+        for (const choice of [{ id: null, label: "All" }, ...table.filters]) {
+          const isSelected = choice.id === filter;
+          const button = el("button", "range", `${isSelected ? "✓ " : ""}${choice.label}`);
+          button.type = "button";
+          button.setAttribute("aria-pressed", String(isSelected));
+          button.addEventListener("click", () => {
+            tableFilters.set(table.title, choice.id);
+            redraw();
+          });
+          row.append(button);
+        }
+        page.append(row);
+      }
+
+      const sort = tableSorts.get(table.title) || table.sort || null;
+      let rows = filter ? table.rows.filter((row) => (row.tags || []).includes(filter)) : table.rows;
+      if (sort) {
+        rows = [...rows].sort((a, b) => {
+          const left = cellSortValue(a.cells[sort.column]);
+          const right = cellSortValue(b.cells[sort.column]);
+          const order = left < right ? -1 : left > right ? 1 : 0;
+          return sort.descending ? -order : order;
+        });
+      }
+
       const wrap = el("div");
       wrap.style.overflowX = "auto";
       const node = el("table");
       const head = el("tr");
-      for (const column of table.columns) head.append(el("th", null, column));
+      table.columns.forEach((column, index) => {
+        const th = el("th");
+        if (table.sortable) {
+          const isSorted = sort && sort.column === index;
+          const button = el("button", "sort", `${column}${isSorted ? (sort.descending ? " ↓" : " ↑") : ""}`);
+          button.type = "button";
+          button.addEventListener("click", () => {
+            // The first click on a column of amounts shows the largest first, which is what is being looked for.
+            const isNumeric = table.rows.some((row) => typeof cellSortValue(row.cells[index]) === "number");
+            tableSorts.set(table.title, { column: index, descending: isSorted ? !sort.descending : isNumeric });
+            redraw();
+          });
+          if (isSorted) th.setAttribute("aria-sort", sort.descending ? "descending" : "ascending");
+          th.append(button);
+        } else {
+          th.textContent = column;
+        }
+        head.append(th);
+      });
       node.append(head);
-      for (const row of table.rows) {
+      for (const row of rows) {
         const line = el("tr");
         row.cells.forEach((cell, index) => {
           const td = el("td");
-          if (index === 0 && row.open) td.append(openButton(cell, row.open));
-          else td.textContent = cell;
+          const text = cellText(cell);
+          if (index === 0 && row.level) {
+            const marked = el("span", "state row-state");
+            marked.append(icon(row.level), el("span", null, text));
+            td.append(marked);
+          } else if (index === (row.openColumn || 0) && row.open) {
+            td.append(openButton(text, row.open));
+          } else {
+            td.textContent = text;
+          }
+          if (cell !== null && typeof cell === "object") td.className = "number";
           line.append(td);
         });
         node.append(line);
       }
       wrap.append(node);
       page.append(wrap);
+      if (!rows.length) page.append(el("div", "card-note", "Nothing matches."));
     }
   }
 
@@ -418,12 +594,15 @@
     page.replaceChildren();
     drawHeader(page, view);
     drawTiles(page, view.tiles);
+    drawDiagram(page, view.diagram);
     drawGroups(page, view);
+    drawCards(page, view);
     drawFacts(page, view.facts);
+    drawBars(page, view.bars);
     drawCharts(page, view, draw);
-    drawTables(page, view.tables);
+    drawTables(page, view.tables, draw);
     if (view.raw) {
-      page.append(el("h2", null, "What it reported"));
+      page.append(el("h2", null, view.rawTitle || "What it reported"));
       page.append(el("pre", "raw", view.raw));
     }
     if (document.scrollingElement) document.scrollingElement.scrollTop = scrollTop;
