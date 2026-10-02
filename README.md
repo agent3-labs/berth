@@ -391,6 +391,18 @@ own and are never touched by a pull.
 Fetching uses `GITLAB_USERNAME` and `GITLAB_TOKEN` from `berth.env` when the
 repository is on `GITLAB_HOST`, the same way app repositories are pulled.
 
+**What a server's folder leaves out.** A server has no use for the files that
+exist to work on Berth itself: the extension's source and tests, the pipeline,
+the scripts run from another machine. `.serverignore` lists them, and
+`berth update` takes them out of the server's folder and keeps them out as the
+branch moves, so what you see on a server is what the server uses. Git on the
+server still holds every file, and the extension's package is built from Git,
+so nothing is lost: `git sparse-checkout disable` shows them all again. Add a
+path to `.serverignore` when you add something a server does not need.
+
+A fresh clone shows everything until its first `berth update`. Do not run
+`berth update` in the clone you work on Berth in, or it is trimmed too.
+
 To have a merge do it for you, the hook server has one more hook:
 
 ```sh
@@ -564,7 +576,9 @@ berth extension
 
 builds `dist/berth.dashboard-<version>.vsix` and prints the command that
 installs it. The package is built by Berth itself; the extension is plain
-JavaScript with nothing to compile, so the server needs no Node.
+JavaScript with nothing to compile, so the server needs no Node. It needs no
+`extension/` folder either: where a server's checkout leaves that out, the
+package is built from Git.
 
 ## Adding a node
 
