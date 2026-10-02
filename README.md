@@ -33,8 +33,8 @@ What it does, in order:
 6. Writes `core/` from `templates/core/` and `berth.env`.
 7. Puts the `berth` command in `~/.local/bin`, or in `/usr/local/bin` when
    run as root, whose PATH has no `~/.local/bin`.
-8. Starts Traefik, code-server, the hook server and the daily backup timer,
-   restarting each only if its config changed.
+8. Starts Traefik, code-server, the hook server, the daily backup timer and
+   the status agents, restarting each only if its config changed.
 
 What it does not do: install Docker, set up the private network between your
 machines, or set up DNS. Those need root or belong to another system, so do
@@ -65,6 +65,7 @@ explains each value.
 | `TRAEFIK_ACME_EMAIL` | Set it for HTTPS with Let's Encrypt. Empty means plain HTTP only |
 | `BACKUP_TIME_UTC` | When the daily backup runs, as `HH:MM` in UTC. Default `03:00` |
 | `BACKUP_KEEP_DAYS`, `BACKUP_KEEP_WEEKS` | How many days and weeks of backups to keep. Default 7 and 4 |
+| `STATUS_INTERVAL_SECONDS`, `STATUS_HISTORY_DAYS` | How often the status folder is rewritten, and how many days of history it keeps. Default 30 and 30 |
 | `CODE_SERVER_DOMAIN` | Domain that opens code-server through Traefik |
 | `CODE_SERVER_ALLOWED_RANGES` | Address ranges allowed to use that domain |
 | `CODE_SERVER_PASSWORD` | Login password for code-server |
@@ -152,7 +153,8 @@ them.
 | `berth deploy <project> <env> <app>` | Ships the app and waits until it is running |
 | `berth restart <project> <env> <app>` | Restarts the app so it rereads files mounted into it |
 | `berth stop <project> <env> <app>` | Removes the app's stack and keeps its data |
-| `berth status` | Shows every target, its state, its node and its domains |
+| `berth status` | Shows every target, its state, its node, its last backup and its domains |
+| `berth refresh` | Rewrites the status folder now |
 | `berth logs <project> <env> <app>` | Follows the app's logs |
 | `berth backup <project> <env> <app>` | Backs up the app's config and data. `--all` does every target |
 | `berth restore <project> <env> <app>` | Puts the app's data back from a backup |
@@ -493,6 +495,52 @@ of the latest `BACKUP_KEEP_WEEKS` weeks.
 The backups are on the manager's own disk. That protects against losing a
 node, a volume or a bad deploy. It does not protect against losing the
 manager, so copy `backups/` somewhere else if the manager also holds the data.
+
+## The status folder
+
+`status/` on the manager holds everything Berth knows about the system, as
+JSON files. Berth is the only writer. Anything can read them: you, a script,
+or the Berth extension for VS Code, which is a view of this folder and nothing
+more.
+
+| File | What it holds |
+|---|---|
+| `summary.json` | What is wrong right now, and the counts. Written last in each round, so it is the one file to watch |
+| `nodes/<node>.json` | A node's processor, memory, disk, network, kernel, uptime, its place in the swarm, and every container on it with what each uses |
+| `targets/<project>/<env>/<app>.json` | An app: state, nodes, domains, each service with its image, containers wanted and running, processor and memory, the commit deployed, the latest pipeline, the last backup |
+| `targets/core/<name>.json` | The same for a core target |
+| `sites/<domain>.json` | Whether the domain answers, how fast, and when its certificate expires |
+| `berth.json` | Berth's own branch, commit and last update |
+| `custom/<name>.json` | What a program in `collectors/` printed |
+| `events.jsonl` | One line per thing that happened: a deploy, a backup, an update, a problem starting, a problem ending |
+| `history/<day>/nodes.jsonl`, `targets.jsonl`, `sites.jsonl` | The numbers once a minute, for charts |
+
+Every file carries `written_at`, so stale numbers can be told from fresh ones,
+and `schema`, which goes up if the shape ever changes in a way an older reader
+would misread. A file is replaced whole, never written in place.
+
+**Where the numbers come from.** The hook server rewrites the folder every
+`STATUS_INTERVAL_SECONDS`. What a node can only say about itself, its
+processor, its disk, its containers, comes from the `status-agent` core
+target: one small container on every node, including nodes that join later,
+that posts its node's numbers to the hook server. An agent reads and reports;
+it changes nothing.
+
+**What counts as a problem.** A target with fewer containers running than
+wanted, a service that keeps failing, a failed health check, a domain that
+does not answer, a certificate within 14 days of expiring, a disk 90% full, a
+node the swarm has lost or that stopped reporting, a backup older than a day
+and a half, a failed pipeline, a failed update. Each is in `summary.json`
+while it lasts and in `events.jsonl` when it starts and when it ends.
+
+**Asking for a round now.** `berth refresh` rewrites the folder at once.
+
+**Adding your own numbers.** Put an executable in `collectors/` on the
+manager. Whatever JSON it prints lands in `status/custom/<its name>.json`
+each round. Use it for what Berth cannot know: a queue's depth, a private
+network's peers.
+
+History older than `STATUS_HISTORY_DAYS` is deleted.
 
 ## Adding a node
 

@@ -1,0 +1,47 @@
+# Written by setup from templates/core/status-agent. To change it, edit the
+# template or berth.env, then run ./setup.sh again.
+#
+# One small agent on every node of the swarm. Each reads its node's numbers
+# and posts them to the hook server on the manager, which writes them into
+# status/. See "The status folder" in the README.
+
+services:
+  agent:
+    image: python:3.13-alpine
+    command: ["python", "-u", "/agent.py"]
+    environment:
+      # The hook server, on the manager's address inside the private network.
+      BERTH_STATUS_URL: http://{{BERTH_NODE_ADDRESS}}:{{HOOK_PORT}}/status/node
+      BERTH_STATUS_TOKEN: {{STATUS_TOKEN}}
+      BERTH_STATUS_INTERVAL_SECONDS: "{{STATUS_INTERVAL_SECONDS}}"
+      # Filled in by the swarm, per node.
+      NODE_NAME: "{{.Node.Hostname}}"
+    configs:
+      - source: agent
+        target: /agent.py
+    volumes:
+      # Read-only, both: the agent lists containers and measures the disk.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /:/host:ro
+    networks:
+      # The node's own network, so the agent counts the node's traffic and
+      # reaches the manager the way the node does.
+      - host
+    deploy:
+      # One on every node, including nodes that join later.
+      mode: global
+      resources:
+        limits:
+          memory: 96M
+
+configs:
+  agent:
+    # A swarm config cannot change once made, so its name carries the file's
+    # digest: a changed agent gets a new config and the old one is dropped.
+    name: berth-status-agent-{{STATUS_AGENT_DIGEST}}
+    file: ./agent.py
+
+networks:
+  host:
+    name: host
+    external: true

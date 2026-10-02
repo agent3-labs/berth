@@ -9,20 +9,26 @@ folder in the tree, deployed as one swarm stack:
 """
 
 import argparse
+import concurrent.futures
+import fcntl
 import getpass
 import hashlib
 import hmac
+import http.client
 import http.server
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tarfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -37,6 +43,10 @@ PROJECTS_DIR = ROOT / "projects"
 APP_TEMPLATES_DIR = ROOT / "templates" / "apps"
 CORE_TEMPLATES_DIR = ROOT / "templates" / "core"
 BACKUPS_DIR = ROOT / "backups"
+# Everything Berth knows about the system, as JSON files. See "The status folder" in the README.
+STATUS_DIR = ROOT / "status"
+# Programs of this machine's own whose JSON output joins the status folder.
+COLLECTORS_DIR = ROOT / "collectors"
 ROUTES_DIR = CORE_DIR / "traefik" / "routes"
 
 # This machine's settings. The example file lists every name; all but these need a value.
@@ -88,6 +98,38 @@ UPDATE_UNIT = "berth-update"
 UPDATE_HOOK_NAMES = ["update"]
 UPDATE_DETAIL_LINE_COUNT = 40
 
+# The shape of the status files. It goes up when a reader written for the old shape would misread the new.
+STATUS_SCHEMA = 1
+SUMMARY_FILE = "summary.json"
+EVENTS_FILE = "events.jsonl"
+HISTORY_DIR = "history"
+CUSTOM_DIR = "custom"
+# The reports the node agents post, kept as they arrive. Readers use nodes/ instead.
+AGENT_REPORTS_DIR = ".reports"
+DOCKER_SOCKET = "/var/run/docker.sock"
+# What the node agents' token is made from, the way each hook's is.
+STATUS_HOOK_NAMES = ["status"]
+STATUS_REPORT_BYTES_MAX = 2 * 1024 * 1024
+STATUS_REQUEST_TIMEOUT_SECONDS = 10
+STATUS_RETRY_SECONDS = 10
+# A node whose agent has missed this many rounds is treated as not reporting.
+STATUS_STALE_INTERVAL_COUNT = 4
+HISTORY_SAMPLE_SECONDS = 60
+PIPELINE_REFRESH_SECONDS = 120
+COLLECTOR_TIMEOUT_SECONDS = 15
+EVENT_COUNT_MAX = 5000
+EVENT_COUNT_KEPT = 4000
+# When a number becomes a problem worth showing.
+DISK_PROBLEM_PERCENT = 90
+MEMORY_PROBLEM_PERCENT = 95
+CERTIFICATE_WARNING_DAYS = 14
+RECENT_FAILURE_SECONDS = 3600
+RECENT_FAILURE_COUNT_PROBLEM = 3
+# A day and a half: one missed nightly run is a warning by the next afternoon.
+BACKUP_STALE_SECONDS = 36 * 3600
+BACKUPS_TARGET_LABEL = "backups"
+NODE_NAME_PATTERN_TEXT = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"
+
 POLL_INTERVAL_SECONDS = 2
 # A deploy counts as converged once every poll in a row agrees, so a crash loop is not a success.
 STABLE_POLL_COUNT = 3
@@ -97,6 +139,7 @@ BACKUP_CONNECT_ATTEMPT_COUNT = 60
 NAME_PATTERN = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 PLACEHOLDER_PATTERN = re.compile(r"\{\{(\w+)\}\}")
 CLOCK_TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+NODE_NAME_PATTERN = re.compile(NODE_NAME_PATTERN_TEXT)
 HOST_RULE_PATTERN = re.compile(r"Host\(`([^`]+)`\)")
 PINNED_NODE_PATTERN = re.compile(r"^node\.hostname\s*==\s*(\S+)$")
 MANAGER_ROLE_PATTERN = re.compile(r"^node\.role\s*==\s*manager$")
@@ -165,7 +208,7 @@ def load_config() -> dict[str, str]:
         raise BerthError(f"{CONFIG_FILE.name} must set both GITLAB_USERNAME and GITLAB_TOKEN, or neither")
     if not CLOCK_TIME_PATTERN.match(config["BACKUP_TIME_UTC"]):
         raise BerthError(f"{CONFIG_FILE.name}: BACKUP_TIME_UTC must be a time such as 03:00")
-    for name in ("BACKUP_KEEP_DAYS", "BACKUP_KEEP_WEEKS"):
+    for name in ("BACKUP_KEEP_DAYS", "BACKUP_KEEP_WEEKS", "STATUS_INTERVAL_SECONDS", "STATUS_HISTORY_DAYS"):
         if not config[name].isdigit() or int(config[name]) < 1:
             raise BerthError(f"{CONFIG_FILE.name}: {name} must be a whole number of at least 1")
     return config
@@ -1194,7 +1237,7 @@ def backup_all_targets() -> None:
             print(f"Skipped {target.label}: it is stopped")
             continue
         try:
-            backup_target(target)
+            run_recorded("backup", target.label, lambda: backup_target(target), lambda: "backed up")
         except BerthError as error:
             print(f"FAILED {target.label}: {error}", file=sys.stderr)
             failures.append(target.label)
@@ -1356,7 +1399,13 @@ def render_core(config: dict[str, str]) -> set[str]:
 
     Files that setup did not write are left alone.
     """
-    values = {**config, "BERTH_ROOT": str(ROOT)}
+    agent_file = CORE_TEMPLATES_DIR / "status-agent" / "agent.py"
+    values = {
+        **config,
+        "BERTH_ROOT": str(ROOT),
+        "STATUS_TOKEN": build_hook_token(config["HOOK_SECRET"], STATUS_HOOK_NAMES),
+        "STATUS_AGENT_DIGEST": hashlib.sha256(agent_file.read_bytes()).hexdigest()[:12],
+    }
     traefik_variant = "https" if config["TRAEFIK_ACME_EMAIL"] else "http"
     changed_names = set()
     for template_dir in sorted(path for path in CORE_TEMPLATES_DIR.iterdir() if path.is_dir()):
@@ -1445,6 +1494,607 @@ def set_up_machine() -> None:
     )
 
 
+# ---------------------------------------------------------------------------- the status folder
+#
+# status/ is everything Berth knows about the system, as JSON files a person, a script or the
+# editor extension can read. Berth is the only writer. Every file says when it was written, so
+# a reader can tell fresh numbers from stale ones.
+
+
+def read_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def format_time(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def write_status_file(relative_path: str, content: dict) -> None:
+    """Write one status file whole. A reader never sees half of it."""
+    path = STATUS_DIR / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    unfinished_path = path.with_name(f".{path.name}.tmp")
+    unfinished_path.write_text(json.dumps({"schema": STATUS_SCHEMA, "written_at": format_time(read_now()), **content}, indent=2) + "\n")
+    unfinished_path.replace(path)
+
+
+def read_json_file(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def record_event(kind: str, level: str, subject: str, message: str) -> None:
+    """Add one line to the log of what happened: a deploy, a backup, a site going down or coming back.
+
+    `level` is "info", "problem" or "resolved".
+    """
+    STATUS_DIR.mkdir(exist_ok=True)
+    event = {"at": format_time(read_now()), "kind": kind, "level": level, "subject": subject, "message": message}
+    with open(STATUS_DIR / EVENTS_FILE, "a") as events_file:
+        fcntl.flock(events_file, fcntl.LOCK_EX)
+        events_file.write(json.dumps(event) + "\n")
+
+
+def trim_events() -> None:
+    events_path = STATUS_DIR / EVENTS_FILE
+    if not events_path.is_file():
+        return
+    with open(events_path, "r+") as events_file:
+        fcntl.flock(events_file, fcntl.LOCK_EX)
+        lines = events_file.readlines()
+        if len(lines) > EVENT_COUNT_MAX:
+            events_file.seek(0)
+            events_file.writelines(lines[-EVENT_COUNT_KEPT:])
+            events_file.truncate()
+
+
+def run_recorded(kind: str, subject: str, action, describe_done) -> None:
+    """Run a command's action and log how it went. `describe_done` words the success, once there is one."""
+    try:
+        action()
+    except BerthError as error:
+        record_event(kind, "problem", subject, f"failed: {str(error).splitlines()[0]}")
+        raise
+    record_event(kind, "info", subject, describe_done())
+
+
+def describe_deployed(target: Target) -> str:
+    source = None if target.unit_file else read_source_status(target)
+    if source and source.get("commit"):
+        return f"deployed {source['commit'][:8]}: {source['subject']}"
+    return "deployed"
+
+
+class DockerSocketConnection(http.client.HTTPConnection):
+    """HTTP over Docker's unix socket, which answers many questions in one call each."""
+
+    def __init__(self) -> None:
+        super().__init__("localhost", timeout=STATUS_REQUEST_TIMEOUT_SECONDS)
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(STATUS_REQUEST_TIMEOUT_SECONDS)
+        self.sock.connect(DOCKER_SOCKET)
+
+
+def read_docker_api(path: str) -> list | dict:
+    connection = DockerSocketConnection()
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        body = response.read()
+        if response.status != 200:
+            raise BerthError(f"Docker answered {response.status} for {path}")
+        return json.loads(body)
+    except OSError as error:
+        raise BerthError(f"could not ask Docker for {path}: {error}") from error
+    finally:
+        connection.close()
+
+
+@dataclass
+class SwarmState:
+    """The swarm as Docker reports it, read once per round."""
+
+    node_names: dict[str, str]
+    nodes: list[dict]
+    services: list[dict]
+    tasks: list[dict]
+
+
+def read_swarm_state() -> SwarmState:
+    nodes = read_docker_api("/nodes")
+    return SwarmState(
+        node_names={node["ID"]: node["Description"]["Hostname"] for node in nodes},
+        nodes=nodes,
+        services=read_docker_api("/services"),
+        tasks=read_docker_api("/tasks"),
+    )
+
+
+def read_agent_reports() -> dict[str, dict]:
+    """The latest report from each node's status agent, by node name."""
+    reports = {}
+    for report_file in sorted((STATUS_DIR / AGENT_REPORTS_DIR).glob("*.json")):
+        report = read_json_file(report_file)
+        if report:
+            reports[report_file.stem] = report
+    return reports
+
+
+def read_age_seconds(timestamp: str | None, now: datetime) -> int | None:
+    if not timestamp:
+        return None
+    try:
+        return int((now - datetime.fromisoformat(timestamp)).total_seconds())
+    except ValueError:
+        return None
+
+
+def build_node_status(node: dict, report: dict | None, now: datetime, interval_seconds: int) -> dict:
+    name = node["Description"]["Hostname"]
+    manager = node.get("ManagerStatus") or {}
+    status = {
+        "name": name,
+        "role": node["Spec"]["Role"],
+        "is_leader": bool(manager.get("Leader")),
+        "swarm_state": node["Status"]["State"],
+        "availability": node["Spec"]["Availability"],
+        "address": node["Status"].get("Addr"),
+        "problems": [],
+    }
+    if status["swarm_state"] != "ready":
+        status["problems"].append(build_problem("problem", "node", name, "node-down", f"the swarm sees it as {status['swarm_state']}"))
+
+    report_age = read_age_seconds((report or {}).get("reported_at"), now)
+    if report is None or report_age is None:
+        status["problems"].append(build_problem("warning", "node", name, "no-report", "its status agent has never reported"))
+        return status
+    status["reported_at"] = report["reported_at"]
+    status["report_age_seconds"] = report_age
+    if report_age > STATUS_STALE_INTERVAL_COUNT * interval_seconds:
+        status["problems"].append(
+            build_problem("warning", "node", name, "no-report", f"its status agent last reported {describe_seconds(report_age)} ago")
+        )
+        return status
+
+    for name_in_report in ("kernel", "uptime_seconds", "cpu", "memory", "disk", "network", "docker", "manager_round_trip_ms"):
+        status[name_in_report] = report.get(name_in_report)
+    status["containers"] = report.get("containers", [])
+    disk, memory = report.get("disk") or {}, report.get("memory") or {}
+    if disk.get("total_bytes"):
+        disk_used_percent = round(100 - disk["free_bytes"] / disk["total_bytes"] * 100)
+        if disk_used_percent >= DISK_PROBLEM_PERCENT:
+            status["problems"].append(build_problem("problem", "node", name, "disk-full", f"its disk is {disk_used_percent}% full"))
+    if memory.get("total_bytes"):
+        memory_used_percent = round(memory["used_bytes"] / memory["total_bytes"] * 100)
+        if memory_used_percent >= MEMORY_PROBLEM_PERCENT:
+            status["problems"].append(build_problem("warning", "node", name, "memory-full", f"its memory is {memory_used_percent}% used"))
+    return status
+
+
+def build_problem(level: str, kind: str, subject: str, code: str, message: str) -> dict:
+    """Something wrong right now. `code` stays the same while the wording's numbers change."""
+    return {"level": level, "kind": kind, "subject": subject, "code": code, "message": message}
+
+
+def describe_seconds(seconds: int) -> str:
+    if seconds < 120:
+        return f"{seconds}s"
+    if seconds < 2 * 3600:
+        return f"{seconds // 60}m"
+    if seconds < 2 * 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def read_folder_size_bytes(folder: Path) -> int:
+    return sum(file.stat().st_size for file in folder.rglob("*") if file.is_file())
+
+
+def build_backup_status(target: Target, now: datetime) -> dict | None:
+    finished = list_finished_backups(target)
+    if not finished:
+        return None
+    latest = finished[0]
+    summary = read_json_file(latest / BACKUP_OK_FILE) or {}
+    return {
+        "last_at": format_time(read_backup_time(latest)),
+        "age_seconds": int((now - read_backup_time(latest)).total_seconds()),
+        "folder": str(latest.relative_to(ROOT)),
+        "size_bytes": read_folder_size_bytes(latest),
+        "dumps": summary.get("dumps", []),
+        "checked": summary.get("checked", []),
+        "volumes": summary.get("volumes", []),
+        "kept_count": len(finished),
+    }
+
+
+def read_source_status(target: Target) -> dict | None:
+    """Where a repository app comes from and which commit is checked out."""
+    source = read_source(target)
+    if source is None:
+        return None
+    status = {"repo": source["REPO_URL"], "branch": source["REPO_BRANCH"], "stack_file": source["STACK_FILE"]}
+    repo_dir = target.folder / REPO_DIR
+    if (repo_dir / ".git").is_dir():
+        shown = subprocess.run(
+            ["git", "log", "-1", "--format=%H%x1f%s%x1f%cI"], cwd=repo_dir, capture_output=True, text=True
+        )
+        if shown.returncode == 0 and shown.stdout.strip():
+            commit, subject, committed_at = shown.stdout.strip().split("\x1f")
+            status |= {"commit": commit, "subject": subject, "committed_at": committed_at}
+    return status
+
+
+def read_pipeline_status(config: dict[str, str], source: dict | None) -> dict | None:
+    """The latest pipeline of an app's branch, when its repository is on the configured GitLab."""
+    if source is None or not config["GITLAB_TOKEN"]:
+        return None
+    prefix = f"https://{config['GITLAB_HOST']}/"
+    if not source["repo"].startswith(prefix):
+        return None
+    project_path = source["repo"].removeprefix(prefix).removesuffix(".git")
+    url = (
+        f"{prefix}api/v4/projects/{urllib.parse.quote(project_path, safe='')}/pipelines"
+        f"?ref={urllib.parse.quote(source['branch'], safe='')}&per_page=1"
+    )
+    request = urllib.request.Request(url, headers={"PRIVATE-TOKEN": config["GITLAB_TOKEN"]})
+    try:
+        with urllib.request.urlopen(request, timeout=STATUS_REQUEST_TIMEOUT_SECONDS) as response:
+            pipelines = json.loads(response.read())
+    except (OSError, ValueError):
+        return None
+    if not pipelines:
+        return None
+    pipeline = pipelines[0]
+    return {
+        "status": pipeline["status"], "commit": pipeline["sha"], "url": pipeline["web_url"],
+        "created_at": pipeline["created_at"], "updated_at": pipeline["updated_at"],
+    }
+
+
+def build_service_status(service: dict, swarm: SwarmState, containers: list[dict], now: datetime) -> dict:
+    spec = service["Spec"]
+    tasks = [task for task in swarm.tasks if task["ServiceID"] == service["ID"]]
+    running_tasks = [task for task in tasks if task["DesiredState"] == "running" and task["Status"]["State"] == "running"]
+    wanted_tasks = [task for task in tasks if task["DesiredState"] == "running"]
+    mode = spec.get("Mode", {})
+    desired_count = mode["Replicated"]["Replicas"] if "Replicated" in mode else len(wanted_tasks)
+    recent_failures = [
+        task for task in tasks
+        if task["Status"]["State"] in ("failed", "rejected")
+        and (read_age_seconds(task["Status"].get("Timestamp", "")[:19] + "+00:00", now) or 0) <= RECENT_FAILURE_SECONDS
+    ]
+    own_containers = [container for container in containers if container.get("service") == spec["Name"]]
+    image, _, digest = spec["TaskTemplate"]["ContainerSpec"]["Image"].partition("@")
+    labels = spec.get("Labels", {})
+    status = {
+        "name": spec["Name"],
+        "image": image,
+        "image_digest": digest or None,
+        "desired_count": desired_count,
+        "running_count": len(running_tasks),
+        "nodes": sorted({swarm.node_names.get(task.get("NodeID", ""), "?") for task in running_tasks}),
+        "updated_at": service.get("UpdatedAt"),
+        "update_state": (service.get("UpdateStatus") or {}).get("State"),
+        "recent_failure_count": len(recent_failures),
+        "last_error": next((task["Status"].get("Err") for task in reversed(recent_failures) if task["Status"].get("Err")), None),
+        "health": sorted({container["health"] for container in own_containers if container.get("health")}),
+        "backup_mode": "dump" if BACKUP_DUMP_LABEL in labels else labels.get(BACKUP_MODE_LABEL),
+    }
+    if any("cpu_percent" in container for container in own_containers):
+        status["cpu_percent"] = round(sum(container.get("cpu_percent", 0) for container in own_containers), 2)
+    if any("memory_bytes" in container for container in own_containers):
+        status["memory_bytes"] = sum(container.get("memory_bytes", 0) for container in own_containers)
+    return status
+
+
+def build_target_status(
+    target: Target, swarm: SwarmState, containers: list[dict], config: dict[str, str], now: datetime,
+    pipelines: dict[str, dict | None],
+) -> dict:
+    is_core = target.folder.parent == CORE_DIR
+    status = {
+        "label": target.label,
+        "kind": "core" if is_core else "app",
+        "command": target.label,
+        "domains": read_domains(target),
+        "problems": [],
+    }
+    if not is_core:
+        status["project"], status["env"], status["app"] = target.label.split(" ")
+
+    if target.unit_file:
+        status["runs_as"] = "timer" if target.unit_file.suffix == ".timer" else "host service"
+        status["state"] = read_unit_state(target)
+        status["nodes"] = [os.uname().nodename] if status["state"] == "running" else []
+        timed_service_file = read_timed_service_file(target)
+        if timed_service_file:
+            shown = subprocess.run(
+                ["systemctl", "--user", "show", timed_service_file.name, "--property", "Result,ExecMainExitTimestamp"],
+                capture_output=True, text=True,
+            ).stdout
+            properties = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+            status["last_run"] = {"result": properties.get("Result"), "finished": properties.get("ExecMainExitTimestamp") or None}
+            if properties.get("Result") not in (None, "", "success"):
+                status["problems"].append(
+                    build_problem("problem", "target", target.label, "run-failed", f"its last run failed. See: berth logs {target.label}")
+                )
+        if status["state"] != "running":
+            status["problems"].append(build_problem("problem", "target", target.label, "not-running", f"it is {status['state']}"))
+    else:
+        status["runs_as"] = "stack"
+        status["stack"] = target.stack_name
+        services = [
+            build_service_status(service, swarm, containers, now)
+            for service in swarm.services
+            if service["Spec"].get("Labels", {}).get("com.docker.stack.namespace") == target.stack_name
+        ]
+        status["services"] = sorted(services, key=lambda service: service["name"])
+        status["nodes"] = sorted({node for service in services for node in service["nodes"]})
+        if not services:
+            status["state"] = "stopped"
+        elif all(service["running_count"] >= service["desired_count"] for service in services):
+            status["state"] = "running"
+        else:
+            running = sum(service["running_count"] for service in services)
+            desired = sum(service["desired_count"] for service in services)
+            status["state"] = "degraded"
+            status["problems"].append(
+                build_problem("problem", "target", target.label, "degraded", f"{running} of {desired} containers are running")
+            )
+        for service in services:
+            if service["recent_failure_count"] >= RECENT_FAILURE_COUNT_PROBLEM:
+                detail = f": {service['last_error']}" if service["last_error"] else ""
+                status["problems"].append(build_problem(
+                    "problem", "target", target.label, "restarting",
+                    f"{service['name']} failed {service['recent_failure_count']} times in the last hour{detail}",
+                ))
+            if "unhealthy" in service["health"]:
+                status["problems"].append(
+                    build_problem("problem", "target", target.label, "unhealthy", f"{service['name']} fails its health check")
+                )
+        if any("cpu_percent" in service for service in services):
+            status["cpu_percent"] = round(sum(service.get("cpu_percent", 0) for service in services), 2)
+        if any("memory_bytes" in service for service in services):
+            status["memory_bytes"] = sum(service.get("memory_bytes", 0) for service in services)
+
+        status["source"] = read_source_status(target)
+        if target.label not in pipelines:
+            pipelines[target.label] = read_pipeline_status(config, status["source"])
+        status["pipeline"] = pipelines[target.label]
+        if status["pipeline"] and status["pipeline"]["status"] == "failed":
+            status["problems"].append(
+                build_problem("warning", "pipeline", target.label, "pipeline-failed", "its latest pipeline failed")
+            )
+
+    status["backup"] = build_backup_status(target, now)
+    return status
+
+
+def check_site(domain: str, uses_https: bool) -> dict:
+    """Ask a domain for its front page, the way a visitor would, and time the answer."""
+    site = {"domain": domain, "url": f"{'https' if uses_https else 'http'}://{domain}/", "up": False}
+    connection_class = http.client.HTTPSConnection if uses_https else http.client.HTTPConnection
+    connection = connection_class(domain, timeout=STATUS_REQUEST_TIMEOUT_SECONDS)
+    started = time.monotonic()
+    try:
+        connection.request("GET", "/", headers={"User-Agent": "berth-status"})
+        response = connection.getresponse()
+        response.read()
+        site["status_code"] = response.status
+        site["response_ms"] = round((time.monotonic() - started) * 1000)
+        # Any answer that is not the server failing counts: a 404 from an API with no front page is still up.
+        site["up"] = response.status < 500
+        if uses_https:
+            expires = ssl.cert_time_to_seconds(connection.sock.getpeercert()["notAfter"])
+            site["certificate_expires_at"] = format_time(datetime.fromtimestamp(expires, timezone.utc))
+            site["certificate_days_left"] = int((expires - time.time()) // 86400)
+    except (OSError, http.client.HTTPException) as error:
+        site["error"] = f"{type(error).__name__}: {error}"
+    finally:
+        connection.close()
+    return site
+
+
+def run_custom_collectors() -> tuple[dict[str, dict], list[dict]]:
+    """Run each executable in collectors/ and keep the JSON it prints.
+
+    This is how something Berth knows nothing about, a private network or a queue, gets into
+    the status folder: a small program on this machine that prints JSON.
+    """
+    results, problems = {}, []
+    for collector in sorted(path for path in COLLECTORS_DIR.glob("*") if path.is_file() and os.access(path, os.X_OK)):
+        try:
+            ran = subprocess.run([str(collector)], capture_output=True, text=True, timeout=COLLECTOR_TIMEOUT_SECONDS)
+            if ran.returncode != 0:
+                raise ValueError((ran.stderr or ran.stdout).strip().splitlines()[-1] if (ran.stderr or ran.stdout).strip() else "it failed")
+            results[collector.stem] = {"data": json.loads(ran.stdout)}
+        except (OSError, ValueError, subprocess.TimeoutExpired, IndexError) as error:
+            results[collector.stem] = {"error": str(error)}
+            problems.append(build_problem("warning", "collector", collector.stem, "collector-failed", f"its collector failed: {error}"))
+    return results, problems
+
+
+def append_history(now: datetime, nodes: list[dict], targets: list[dict], sites: list[dict], keep_days: int) -> None:
+    """One line per node, target and site, for the charts. Days older than the keep are deleted."""
+    day_dir = STATUS_DIR / HISTORY_DIR / now.strftime("%Y-%m-%d")
+    day_dir.mkdir(parents=True, exist_ok=True)
+    at = format_time(now)
+    node_lines = [
+        {
+            "at": at, "name": node["name"],
+            "cpu_percent": (node.get("cpu") or {}).get("percent"), "load_1m": (node.get("cpu") or {}).get("load_1m"),
+            "memory_used_bytes": (node.get("memory") or {}).get("used_bytes"),
+            "disk_used_bytes": (node.get("disk") or {}).get("used_bytes"),
+            "received_bytes_per_second": (node.get("network") or {}).get("received_bytes_per_second"),
+            "sent_bytes_per_second": (node.get("network") or {}).get("sent_bytes_per_second"),
+            "manager_round_trip_ms": node.get("manager_round_trip_ms"),
+        }
+        for node in nodes
+    ]
+    target_lines = [
+        {"at": at, "name": target["label"], "state": target["state"],
+         "cpu_percent": target.get("cpu_percent"), "memory_bytes": target.get("memory_bytes")}
+        for target in targets
+    ]
+    site_lines = [
+        {"at": at, "name": site["domain"], "up": site["up"], "status_code": site.get("status_code"), "response_ms": site.get("response_ms")}
+        for site in sites
+    ]
+    for file_name, lines in (("nodes.jsonl", node_lines), ("targets.jsonl", target_lines), ("sites.jsonl", site_lines)):
+        with open(day_dir / file_name, "a") as history_file:
+            history_file.writelines(json.dumps(line) + "\n" for line in lines)
+    for old_day_dir in sorted((STATUS_DIR / HISTORY_DIR).glob("*"))[:-keep_days]:
+        shutil.rmtree(old_day_dir, ignore_errors=True)
+
+
+def remove_stale_status_files(folder: str, current_paths: set[Path]) -> None:
+    """Drop the file of a target, node or site that no longer exists."""
+    for path in (STATUS_DIR / folder).rglob("*.json"):
+        if path not in current_paths:
+            path.unlink()
+
+
+def write_status(pipelines: dict[str, dict | None] | None = None, writes_history: bool = False) -> dict:
+    """One round: read everything, write the status folder, and return the summary."""
+    config = load_config()
+    now = read_now()
+    interval_seconds = int(config["STATUS_INTERVAL_SECONDS"])
+    swarm = read_swarm_state()
+    reports = read_agent_reports()
+
+    nodes = [build_node_status(node, reports.get(node["Description"]["Hostname"]), now, interval_seconds) for node in swarm.nodes]
+    containers = [container for node in nodes for container in node.get("containers", [])]
+    targets = [build_target_status(target, swarm, containers, config, now, pipelines if pipelines is not None else {}) for target in list_targets()]
+
+    uses_https = bool(config["TRAEFIK_ACME_EMAIL"])
+    site_owners = {domain: target["label"] for target in targets if target["state"] != "stopped" for domain in target["domains"]}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        sites = list(pool.map(lambda domain: check_site(domain, uses_https), sorted(site_owners)))
+    for site in sites:
+        site["target"] = site_owners[site["domain"]]
+        site["problems"] = []
+        if not site["up"]:
+            reason = site.get("error") or f"it answers {site.get('status_code')}"
+            site["problems"].append(build_problem("problem", "site", site["domain"], "site-down", f"it is not answering: {reason}"))
+        elif site.get("certificate_days_left") is not None and site["certificate_days_left"] < CERTIFICATE_WARNING_DAYS:
+            site["problems"].append(build_problem(
+                "warning", "site", site["domain"], "certificate-expiring",
+                f"its certificate expires in {site['certificate_days_left']} days",
+            ))
+
+    backups_target = next((target for target in targets if target["label"] == BACKUPS_TARGET_LABEL), None)
+    if backups_target and backups_target["state"] == "running":
+        for target in targets:
+            age_seconds = (target["backup"] or {}).get("age_seconds")
+            if target["state"] != "stopped" and (age_seconds is None or age_seconds > BACKUP_STALE_SECONDS):
+                age_note = "it has never been backed up" if age_seconds is None else f"its last backup is {describe_seconds(age_seconds)} old"
+                target["problems"].append(build_problem("warning", "backup", target["label"], "backup-stale", age_note))
+
+    custom, custom_problems = run_custom_collectors()
+    update = read_update_status()
+    berth_problems = []
+    if update.get("state") == "failed":
+        berth_problems.append(build_problem("problem", "berth", "berth", "update-failed", "its last update failed. See: berth hook update"))
+    commit = subprocess.run(["git", "log", "-1", "--format=%H%x1f%s%x1f%cI"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    branch = subprocess.run(["git", "symbolic-ref", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    berth = {
+        "root": str(ROOT), "node": os.uname().nodename, "branch": branch or None,
+        "commit": commit.split("\x1f")[0] if commit else None, "commit_subject": commit.split("\x1f")[1] if commit else None,
+        "update": update, "interval_seconds": interval_seconds, "history_days": int(config["STATUS_HISTORY_DAYS"]),
+        "backup_time_utc": config["BACKUP_TIME_UTC"],
+    }
+
+    problems = (
+        [problem for item in nodes + targets + sites for problem in item["problems"]] + custom_problems + berth_problems
+    )
+    summary = {
+        "problems": problems,
+        "counts": {
+            "nodes": len(nodes), "targets": len(targets), "sites": len(sites),
+            "targets_running": sum(target["state"] == "running" for target in targets),
+            "sites_up": sum(site["up"] for site in sites),
+            "problems": sum(problem["level"] == "problem" for problem in problems),
+            "warnings": sum(problem["level"] == "warning" for problem in problems),
+        },
+        "nodes": [node["name"] for node in nodes],
+        "targets": [target["label"] for target in targets],
+        "sites": [site["domain"] for site in sites],
+        "custom": sorted(custom),
+        "interval_seconds": interval_seconds,
+    }
+
+    # What changed since the last round goes in the event log, once, as it starts and as it ends.
+    earlier_summary = read_json_file(STATUS_DIR / SUMMARY_FILE) or {}
+    earlier_keys = {(problem["kind"], problem["subject"], problem["code"]): problem for problem in earlier_summary.get("problems", [])}
+    current_keys = {(problem["kind"], problem["subject"], problem["code"]): problem for problem in problems}
+    if earlier_summary:
+        for key in current_keys.keys() - earlier_keys.keys():
+            record_event(key[0], "problem", key[1], current_keys[key]["message"])
+        for key in earlier_keys.keys() - current_keys.keys():
+            record_event(key[0], "resolved", key[1], f"no longer: {earlier_keys[key]['message']}")
+
+    written = {"nodes": set(), "targets": set(), "sites": set(), CUSTOM_DIR: set()}
+    for node in nodes:
+        write_status_file(f"nodes/{node['name']}.json", node)
+        written["nodes"].add(STATUS_DIR / f"nodes/{node['name']}.json")
+    for target in targets:
+        relative_path = f"targets/{target['kind']}/{target['label'].replace(' ', '/')}.json" if target["kind"] == "core" else f"targets/{target['label'].replace(' ', '/')}.json"
+        write_status_file(relative_path, target)
+        written["targets"].add(STATUS_DIR / relative_path)
+    for site in sites:
+        write_status_file(f"sites/{site['domain']}.json", site)
+        written["sites"].add(STATUS_DIR / f"sites/{site['domain']}.json")
+    for name, result in custom.items():
+        write_status_file(f"{CUSTOM_DIR}/{name}.json", result)
+        written[CUSTOM_DIR].add(STATUS_DIR / f"{CUSTOM_DIR}/{name}.json")
+    for folder, paths in written.items():
+        remove_stale_status_files(folder, paths)
+    write_status_file("berth.json", berth)
+    if writes_history:
+        append_history(now, nodes, targets, sites, int(config["STATUS_HISTORY_DAYS"]))
+    trim_events()
+    # Last, so a reader that waits for the summary finds every other file already in place.
+    write_status_file(SUMMARY_FILE, summary)
+    return summary
+
+
+def run_status_loop() -> None:
+    """Keep the status folder fresh for as long as the hook server runs."""
+    pipelines: dict[str, dict | None] = {}
+    pipelines_read_at = 0.0
+    history_written_at = 0.0
+    while True:
+        started = time.monotonic()
+        try:
+            interval_seconds = int(load_config()["STATUS_INTERVAL_SECONDS"])
+            if started - pipelines_read_at >= PIPELINE_REFRESH_SECONDS:
+                pipelines, pipelines_read_at = {}, started
+            writes_history = started - history_written_at >= HISTORY_SAMPLE_SECONDS
+            write_status(pipelines, writes_history)
+            if writes_history:
+                history_written_at = started
+        except Exception as error:  # The loop must outlive one bad round: a restarting Docker, a full disk.
+            interval_seconds = STATUS_RETRY_SECONDS
+            print(f"status: {type(error).__name__}: {error}", flush=True)
+        time.sleep(max(interval_seconds - (time.monotonic() - started), 1))
+
+
+def refresh_status() -> None:
+    summary = write_status()
+    counts = summary["counts"]
+    print(
+        f"Wrote {STATUS_DIR.relative_to(ROOT)}/: {counts['targets_running']} of {counts['targets']} targets running, "
+        f"{counts['sites_up']} of {counts['sites']} sites up, {counts['problems']} problem(s), {counts['warnings']} warning(s)"
+    )
+    for problem in summary["problems"]:
+        print(f"  {problem['level']}: {problem['subject']}: {problem['message']}")
+
+
 def write_update_status(state: str, **details: str) -> None:
     status = {"state": state, "at": datetime.now().astimezone().isoformat(timespec="seconds"), **details}
     UPDATE_STATUS_FILE.write_text(json.dumps(status, indent=2) + "\n")
@@ -1493,9 +2143,12 @@ def update_berth() -> None:
             restart_unit(hook_server, DEPLOY_TIMEOUT_SECONDS)
     except BerthError as error:
         write_update_status("failed", detail=str(error))
+        record_event("update", "problem", "berth", f"update failed: {str(error).splitlines()[0]}")
         raise
     detail_lines = setup_output.splitlines()[-UPDATE_DETAIL_LINE_COUNT:]
     write_update_status("done", branch=branch, commit=commit, detail="\n".join(detail_lines))
+    if commit != earlier_commit:
+        record_event("update", "info", "berth", f"updated from {earlier_commit[:8]} to {commit[:8]}")
 
 
 def is_update_running() -> bool:
@@ -1618,9 +2271,41 @@ class HookHandler(http.server.BaseHTTPRequestHandler):
         # The update restarts this server, so it cannot wait here for the result. GET /update has it.
         self.respond(202, "update started. GET /update reports how it went.")
 
+    def receive_node_report(self) -> None:
+        expected_header = f"Bearer {build_hook_token(self.secret, STATUS_HOOK_NAMES)}"
+        if not hmac.compare_digest(self.headers.get("Authorization", ""), expected_header):
+            self.respond(401, "missing or wrong token")
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 0 < length <= STATUS_REPORT_BYTES_MAX:
+            self.respond(413, "a report must be JSON of at most 2 MB")
+            return
+        try:
+            report = json.loads(self.rfile.read(length))
+            node_name = report["node"]
+            if not isinstance(node_name, str) or not NODE_NAME_PATTERN.match(node_name):
+                raise ValueError("node")
+        except (ValueError, KeyError, TypeError):
+            self.respond(400, "not a node report")
+            return
+        reports_dir = STATUS_DIR / AGENT_REPORTS_DIR
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        unfinished_path = reports_dir / f".{node_name}.tmp"
+        unfinished_path.write_text(json.dumps(report))
+        unfinished_path.replace(reports_dir / f"{node_name}.json")
+        self.respond(200, "ok")
+
+    def log_message(self, format: str, *args) -> None:
+        # The node agents report every few seconds. Their lines would bury the deploys.
+        if self.path.strip("/") != "status/node":
+            super().log_message(format, *args)
+
     def do_POST(self) -> None:
         if self.is_update_request():
             self.start_update()
+            return
+        if self.path.strip("/") == "status/node":
+            self.receive_node_report()
             return
         parts = self.path.strip("/").split("/")
         if len(parts) != 4 or parts[0] != "deploy" or not all(NAME_PATTERN.match(part) for part in parts[1:]):
@@ -1655,6 +2340,8 @@ def serve_hooks() -> None:
     address = (config["BERTH_NODE_ADDRESS"], int(config["HOOK_PORT"]))
     server = http.server.ThreadingHTTPServer(address, HookHandler)
     print(f"Listening for deploy hooks on {address[0]}:{address[1]}", flush=True)
+    # The same process keeps the status folder fresh, so there is one thing to keep running.
+    threading.Thread(target=run_status_loop, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1697,6 +2384,7 @@ def build_parser() -> argparse.ArgumentParser:
     stop.add_argument("target", nargs="+", help=target_help)
 
     commands.add_parser("status", help="show every target, its state, its node and its domains")
+    commands.add_parser("refresh", help="rewrite the status folder now, instead of waiting for the next round")
 
     logs = commands.add_parser("logs", help="follow the target's logs")
     logs.add_argument("target", nargs="+", help=target_help)
@@ -1736,11 +2424,18 @@ def main() -> int:
             template = args.template or ("repo" if args.repo else "web")
             create_app(args.project, args.env, args.app, template, values)
         elif args.command == "deploy":
-            deploy_target(resolve_target(args.target), args.timeout_seconds)
+            target = resolve_target(args.target)
+            run_recorded(
+                "deploy", target.label, lambda: deploy_target(target, args.timeout_seconds), lambda: describe_deployed(target)
+            )
         elif args.command == "restart":
-            restart_target(resolve_target(args.target), args.timeout_seconds)
+            target = resolve_target(args.target)
+            run_recorded("restart", target.label, lambda: restart_target(target, args.timeout_seconds), lambda: "restarted")
         elif args.command == "stop":
-            stop_target(resolve_target(args.target))
+            target = resolve_target(args.target)
+            run_recorded("stop", target.label, lambda: stop_target(target), lambda: "stopped")
+        elif args.command == "refresh":
+            refresh_status()
         elif args.command == "status":
             show_status()
         elif args.command == "logs":
@@ -1751,9 +2446,14 @@ def main() -> int:
             if args.all:
                 backup_all_targets()
             else:
-                backup_target(resolve_target(args.target))
+                target = resolve_target(args.target)
+                run_recorded("backup", target.label, lambda: backup_target(target), lambda: "backed up")
         elif args.command == "restore":
-            restore_target(resolve_target(args.target), args.timestamp, args.yes)
+            target = resolve_target(args.target)
+            run_recorded(
+                "restore", target.label, lambda: restore_target(target, args.timestamp, args.yes),
+                lambda: f"restored from {find_backup(target, args.timestamp).name}",
+            )
         elif args.command == "hook":
             show_hook(args.names)
         elif args.command == "serve-hooks":
