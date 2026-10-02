@@ -1,0 +1,18 @@
+# Written by setup from templates/core/hook-server. To change it, edit the
+# template or berth.env, then run ./setup.sh again.
+#
+# Receives deploy hooks and runs `berth deploy` for them. It runs on this
+# machine under systemd, because deploying needs the swarm manager and this tree.
+
+[Unit]
+Description=Berth deploy hook server
+After=network-online.target docker.service
+
+[Service]
+ExecStart=/usr/bin/env python3 "{{BERTH_ROOT}}/scripts/berth.py" serve-hooks
+# The address may not exist yet at boot, so keep retrying.
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

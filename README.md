@@ -1,9 +1,10 @@
 # Berth
 
 A deployment system that is a folder tree. Every app is a folder holding a
-Compose file and an env file. The `berth` command ships those folders to a
-Docker Swarm as stacks, each pinned to the node you choose. Traefik routes
-domains to them, and code-server is the interface you work in.
+Compose file and an env file, grouped by project and environment. The `berth`
+command ships those folders to a Docker Swarm as stacks, each pinned to the
+node you choose. Traefik routes domains to them, code-server is the interface
+you work in, and a deploy hook lets a pipeline redeploy an app.
 
 This repository is generic: it holds no address, domain, password or app.
 Everything specific to a machine lives in files that Git ignores.
@@ -30,7 +31,8 @@ What it does, in order:
 5. Lets your services start at boot (`loginctl enable-linger`).
 6. Writes `core/` from `templates/core/` and `berth.env`.
 7. Puts the `berth` command in `~/.local/bin`.
-8. Starts Traefik and code-server, restarting each only if its config changed.
+8. Starts Traefik, code-server and the hook server, restarting each only if
+   its config changed.
 
 What it does not do: install Docker, install a VPN such as Tailscale, or set
 up DNS. Those need root or belong to another system, so do them first.
@@ -61,6 +63,16 @@ explains each value.
 | `CODE_SERVER_PASSWORD` | Login password for code-server |
 | `CODE_SERVER_PORT` | Port code-server listens on |
 | `CODE_SERVER_VERSION` | code-server release to install |
+| `HOOK_DOMAIN` | Domain that receives deploy hooks |
+| `HOOK_SECRET` | Secret every app's hook token is made from |
+| `HOOK_PORT` | Port the hook server listens on |
+| `GITLAB_HOST`, `GITLAB_REGISTRY` | Your GitLab and its container registry |
+| `GITLAB_USERNAME`, `GITLAB_TOKEN` | Credential that reads your repositories and registry. Empty means public only |
+
+The GitLab credential is a deploy token or an access token with the
+`read_repository` and `read_registry` scopes. Setup logs Docker in to the
+registry with it, and `berth deploy` uses it to pull app repositories. It is
+given to Git for `GITLAB_HOST` only, and is never written into a repository.
 
 With HTTPS, Let's Encrypt checks each domain over port 80, so every domain must
 resolve to the machine's public address. A domain that resolves to a private or
@@ -84,7 +96,9 @@ On the machine only, ignored by Git:
 berth.env            this machine's configuration and secrets
 core/traefik/        the reverse proxy, written by setup
 core/code-server/    the VS Code interface, written by setup
-apps/<app>/<env>/    one app environment: docker-compose.yml + .env
+core/hook-server/    the deploy hook server, written by setup
+projects/<project>/<env>/<app>/
+                     one app: source.env or docker-compose.yml, plus .env
 backups/             archives made by `berth backup`
 ```
 
@@ -92,54 +106,161 @@ Setup rewrites the files in `core/` that come from a template, so change the
 template or `berth.env` instead of those files. Files you add yourself, such as
 extra routes in `core/traefik/routes/`, are left alone.
 
-Your `apps/` folders are your own configuration. Keep them in a separate
+Your `projects/` folders are your own configuration. Keep them in a separate
 private repository if you want history for them.
 
 ## Targets
 
-Every folder under `core/` and every `apps/<app>/<env>/` folder is a target,
-deployed as one swarm stack. `apps/shop-api/prod` becomes the stack
-`shop-api-prod`; `core/traefik` becomes `berth-traefik`.
+Apps are grouped by project, then by environment:
+
+```
+projects/
+  shop/
+    dev/
+      api/
+      web/
+    prod/
+      api/
+      web/
+```
+
+Every app folder and every folder under `core/` is a target, deployed as one
+swarm stack. `projects/shop/prod/api` becomes the stack `shop-api-prod`;
+`core/traefik` becomes `berth-traefik`.
 
 A core folder that holds `<name>.service` instead of a Compose file is a host
-service: systemd runs it on this machine, outside the swarm. code-server is
-one, so the interface you fix things from keeps working when the swarm or
-Traefik is broken. The same `berth` commands work on it.
+service: systemd runs it on this machine, outside the swarm. code-server and
+the hook server are host services, so the interface you fix things from keeps
+working when the swarm or Traefik is broken. The same `berth` commands work on
+them.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `berth setup` | What `setup.sh` runs |
-| `berth create <app> <env> --image <image> --domain <domain>` | Scaffolds `apps/<app>/<env>/` from `templates/apps/web/` |
-| `berth deploy <app> <env>` | Ships the app and waits until it is running |
-| `berth restart <app> <env>` | Restarts the app so it rereads files mounted into it |
-| `berth stop <app> <env>` | Removes the app's stack and keeps its data |
+| `berth create <project> <env> <app> --repo <url> --branch <branch> --stack-file <path>` | Adds an app that comes from a Git repository |
+| `berth create <project> <env> <app> --template <name>` | Adds an app from a template in `templates/apps/` |
+| `berth deploy <project> <env> <app>` | Ships the app and waits until it is running |
+| `berth restart <project> <env> <app>` | Restarts the app so it rereads files mounted into it |
+| `berth stop <project> <env> <app>` | Removes the app's stack and keeps its data |
 | `berth status` | Shows every target, its state, its node and its domains |
-| `berth logs <app> <env>` | Follows the app's logs |
-| `berth backup <app> <env>` | Archives the app's config and volumes |
+| `berth logs <project> <env> <app>` | Follows the app's logs |
+| `berth backup <project> <env> <app>` | Archives the app's config and volumes |
+| `berth hook <project> <env> <app>` | Shows the URL and token that redeploy the app from outside |
 
-A core service takes one name instead of two: `berth deploy traefik`.
+A core service takes one name instead of three: `berth deploy traefik`.
 
 `berth` runs on a swarm manager, because only a manager can deploy stacks.
 
 ## Adding an app
 
-```sh
-berth create shop-api dev \
-  --image registry.example.com/group/shop-api:dev \
-  --domain api.dev.example.com --port 8000 --node <node hostname>
-```
+An app comes from one of two places: a Git repository that holds its stack
+file, or a template in this repository.
 
-Then put the app's secrets in `apps/shop-api/dev/.env` and run
-`berth deploy shop-api dev`.
+Either way:
 
-- An image in a private registry needs `docker login <registry>` once on the
-  manager. `berth deploy` passes that login on to the node that runs the app.
-- `.env` files hold secrets and are never committed.
+- The app's `.env` holds its secrets. It stays on the server and is never
+  committed.
 - A deploy fails loudly: if the app is not running within the timeout, or the
   swarm rolls the update back, `berth deploy` prints the task errors and exits
   with an error.
+
+### From a repository
+
+```sh
+berth create shop dev api \
+  --repo https://gitlab.example.com/shop/api.git \
+  --branch dev \
+  --stack-file docker-compose.dev.yml
+```
+
+`--stack-file` is the path, inside the repository, of the Compose file to
+deploy as the swarm stack. `berth create` clones the repository at once, so a
+wrong URL, branch or path fails there and leaves nothing behind. The three
+values are kept in `projects/shop/dev/api/source.env`, where you can change
+them.
+
+Then put the app's secrets in `projects/shop/dev/api/.env` and run
+`berth deploy shop dev api`. Every deploy pulls the branch first, so the stack
+file that runs is always the one at the tip of the branch.
+
+The stack file is deployed with `docker stack deploy`, so it must be written
+for swarm. In it you can use:
+
+- `${NAME}` for any value in the app's `.env`. The `.env` is also placed next
+  to the stack file, so `env_file: .env` works.
+- `${BERTH_PROJECT}`, `${BERTH_ENV}`, `${BERTH_APP}`, `${BERTH_STACK}` and
+  `${BERTH_NETWORK}`, which Berth sets for every app.
+
+A stack file for a web app, with its domain and node in `.env` as `DOMAIN` and
+`NODE`:
+
+```yaml
+services:
+  api:
+    image: registry.example.com/shop/api:dev
+    env_file: .env
+    networks:
+      - berth-proxy
+      - project
+    deploy:
+      placement:
+        constraints:
+          - node.hostname == ${NODE}
+      update_config:
+        order: start-first
+        failure_action: rollback
+      labels:
+        - traefik.enable=true
+        - traefik.swarm.lbswarm=true
+        - traefik.http.routers.${BERTH_STACK}.rule=Host(`${DOMAIN}`)
+        - traefik.http.services.${BERTH_STACK}.loadbalancer.server.port=8000
+
+networks:
+  berth-proxy:
+    external: true
+  project:
+    name: ${BERTH_NETWORK}
+    external: true
+```
+
+Write the labels as a list, as above: `${NAME}` is filled in values, not in the
+keys of a mapping.
+
+### From a template
+
+```sh
+berth create shop dev mongodb --template mongodb
+berth deploy shop dev mongodb
+```
+
+| Template | What it gives | Reached by the project's other apps at |
+|---|---|---|
+| `mongodb` | MongoDB 7, standalone, login required | `mongodb:27017` |
+| `postgres` | PostgreSQL 17 | `postgres:5432` |
+| `redis` | Redis 7 with a password, data kept on disk | `redis:6379` |
+| `kafka` | Kafka 4, one broker in KRaft mode, no login | `kafka:9092` |
+| `web` | A web app from an image, with a domain | its domain |
+
+Every template is written for swarm: it is pinned to a node, because its data
+volume lives there; it has a health check, so a deploy waits until the service
+answers; and it joins only its project's private network. `berth create` puts a
+freshly generated password in the app's `.env` where the service needs one.
+
+The `web` template takes `--image`, `--domain` and `--port`. Every template
+takes `--node`, and is pinned to the manager without it.
+
+A template is a folder under `templates/apps/`. Add your own there.
+
+### The project network
+
+Every project environment has a private network, named `<project>-<env>`, that
+`berth deploy` creates. Apps of `shop` in `dev` reach each other on it by
+service name, which is how `api` finds `mongodb`. Apps of another project, or
+of `shop` in `prod`, are not on it and cannot reach them.
+
+Only apps that Traefik must route to also join `berth-proxy`.
 
 ## Pinning
 
@@ -152,8 +273,9 @@ deploy:
       - node.hostname == <node hostname>
 ```
 
-- `berth create --node <node>` sets it. Without `--node` the app is pinned to
-  the machine you run the command on.
+- For a template app, `berth create --node <node>` sets it. Without `--node`
+  the app is pinned to the machine you run the command on.
+- For a repository app, the constraint is in the repository's stack file.
 - To move an app, change the hostname in its Compose file and run
   `berth deploy`. `berth status` shows where each app runs.
 - **Volumes do not move with the app.** A volume lives on the node where it was
@@ -172,6 +294,49 @@ For anything that is not a swarm service, add a file to
 
 App labels are the same with and without HTTPS. When `TRAEFIK_ACME_EMAIL` is
 set, Traefik redirects every domain to HTTPS and gets its certificate itself.
+
+## Deploy hooks
+
+Every app has its own hook, so a pipeline can redeploy it after pushing a new
+image. On the manager:
+
+```sh
+berth hook shop dev api
+```
+
+prints the app's URL and token. A `POST` to the URL with the token runs
+`berth deploy` for that app, which pulls whatever its image tag now points to:
+
+```sh
+curl --fail-with-body -sS -X POST \
+  -H "Authorization: Bearer <token>" \
+  https://<HOOK_DOMAIN>/deploy/shop/dev/api
+```
+
+- For a repository app the deploy pulls the branch first, so the hook picks up
+  a new commit and a new image together.
+- It answers `200` only once the app is running the new version, and `500`
+  with the task errors if the deploy fails or is rolled back. The request
+  stays open while the deploy runs, so give the caller a few minutes.
+- Each app's token is different, and `shop dev api` and `shop prod api` are
+  different apps. A token can redeploy only its own app, and nothing else.
+- Tokens are made from `HOOK_SECRET`, so nothing is stored per app. Changing
+  `HOOK_SECRET` and running `./setup.sh` replaces every token.
+- Two hooks for the same app run one after the other.
+
+`berth logs hook-server` shows every call.
+
+As the last job of a GitLab pipeline, after the image is pushed, with the URL
+and token stored as masked CI/CD variables:
+
+```yaml
+deploy:
+  stage: deploy
+  script:
+    - >
+      curl --fail-with-body -sS --max-time 600 -X POST
+      -H "Authorization: Bearer $BERTH_HOOK_TOKEN" "$BERTH_HOOK_URL"
+```
 
 ## Zero-downtime deploys
 
@@ -197,13 +362,19 @@ is.
 
 ## Adding a node
 
-Only the manager needs this repository. Another machine needs Docker and a
-network path to the manager:
+Another machine needs Docker, a network path to the manager, and SSH access to
+it. On that machine:
 
 ```sh
-docker swarm join-token worker        # on the manager: prints the join command
-docker swarm join --token <token> --advertise-addr <that machine's address> <BERTH_NODE_ADDRESS>:2377
+scripts/join-swarm.sh <manager ssh target> <that machine's address>
 ```
+
+The script fetches the join token from the manager and joins as a worker,
+advertising the address you give it. It refuses to run on a machine that is
+already in a swarm.
+
+A worker only runs what the manager sends it. `berth` itself runs on the
+manager.
 
 Apps reach each other and Traefik over the `berth-proxy` overlay network. An
 app with several services on different nodes gets its own overlay network; give

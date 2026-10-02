@@ -5,7 +5,7 @@
 
 # Written by setup and by `berth create`, so specific to this machine.
 /core/
-/apps/
+/projects/
 /backups/
 
 __pycache__/

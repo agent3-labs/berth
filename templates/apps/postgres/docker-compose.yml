@@ -1,0 +1,35 @@
+# PostgreSQL for {{project}} ({{env}}).
+#
+# Other apps of {{project}} ({{env}}) reach it at postgres:5432. It is not
+# reachable from outside the project's network.
+
+services:
+  postgres:
+    image: postgres:17
+    # The user, password and database name are in .env.
+    env_file: .env
+    volumes:
+      - data:/var/lib/postgresql/data
+    networks:
+      - project
+    # Time to finish writes and shut down cleanly.
+    stop_grace_period: 1m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --username \"$$POSTGRES_USER\" --dbname \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      placement:
+        constraints:
+          # The data volume lives on this node, so the server must stay on it.
+          - node.hostname == {{node}}
+
+networks:
+  project:
+    name: {{network}}
+    external: true
+
+volumes:
+  data:

@@ -1,0 +1,16 @@
+# Written by setup from templates/core/traefik. To change it, edit the template
+# or berth.env, then run ./setup.sh again.
+#
+# Gives the deploy hook server its domain through Traefik.
+
+http:
+  routers:
+    hook-server:
+      rule: Host(`{{HOOK_DOMAIN}}`)
+      service: hook-server
+
+  services:
+    hook-server:
+      loadBalancer:
+        servers:
+          - url: http://{{BERTH_NODE_ADDRESS}}:{{HOOK_PORT}}

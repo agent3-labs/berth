@@ -4,18 +4,23 @@
 `berth setup` prepares a machine from berth.env. After that, a target is one
 folder in the tree, deployed as one swarm stack:
 
-    berth deploy traefik          core/traefik         stack berth-traefik
-    berth deploy shop-api prod    apps/shop-api/prod   stack shop-api-prod
+    berth deploy traefik          core/traefik             stack berth-traefik
+    berth deploy shop prod api    projects/shop/prod/api   stack shop-api-prod
 """
 
 import argparse
 import getpass
+import hashlib
+import hmac
+import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -24,7 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE_DIR = ROOT / "core"
-APPS_DIR = ROOT / "apps"
+PROJECTS_DIR = ROOT / "projects"
 APP_TEMPLATES_DIR = ROOT / "templates" / "apps"
 CORE_TEMPLATES_DIR = ROOT / "templates" / "core"
 BACKUPS_DIR = ROOT / "backups"
@@ -33,9 +38,13 @@ ROUTES_DIR = CORE_DIR / "traefik" / "routes"
 # This machine's settings. The example file lists every name; all but these need a value.
 CONFIG_FILE = ROOT / "berth.env"
 CONFIG_EXAMPLE_FILE = ROOT / "berth.env.example"
-OPTIONAL_CONFIG_NAMES = {"TRAEFIK_ACME_EMAIL"}
+OPTIONAL_CONFIG_NAMES = {"TRAEFIK_ACME_EMAIL", "GITLAB_USERNAME", "GITLAB_TOKEN"}
 
 COMPOSE_FILE = "docker-compose.yml"
+# An app that comes from a Git repository holds this file instead of a Compose file.
+SOURCE_FILE = "source.env"
+SOURCE_NAMES = ("REPO_URL", "REPO_BRANCH", "STACK_FILE")
+REPO_DIR = "repo"
 ENV_FILE = ".env"
 PROXY_NETWORK = "berth-proxy"
 HELPER_IMAGE = "alpine"
@@ -71,16 +80,18 @@ class Target:
     # Set for a host service: a core folder holding <name>.service, run by systemd on this
     # machine instead of the swarm. code-server is one, so it keeps working if the swarm breaks.
     unit_file: Path | None = None
+    # Set for an app: the private overlay network shared by every app of its project environment.
+    network_name: str | None = None
 
 
-def run_docker(*args: str, cwd: Path | None = None) -> None:
-    result = subprocess.run(["docker", *args], cwd=cwd)
+def run_docker(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+    result = subprocess.run(["docker", *args], cwd=cwd, env=env)
     if result.returncode != 0:
         raise BerthError(f"docker {' '.join(args[:2])} failed")
 
 
-def read_docker(*args: str, cwd: Path | None = None) -> str:
-    result = subprocess.run(["docker", *args], cwd=cwd, capture_output=True, text=True)
+def read_docker(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
+    result = subprocess.run(["docker", *args], cwd=cwd, env=env, capture_output=True, text=True)
     if result.returncode != 0:
         raise BerthError(result.stderr.strip() or f"docker {' '.join(args[:2])} failed")
     return result.stdout
@@ -100,17 +111,23 @@ def read_env_file(path: Path) -> dict[str, str]:
 
 
 def load_config() -> dict[str, str]:
-    """berth.env, with a value for every name the example file lists."""
+    """berth.env, with a value for every name the example file lists.
+
+    A name that berth.env leaves out takes the example file's value, which is only set for
+    values that suit every machine, such as a port.
+    """
     if not CONFIG_FILE.is_file():
         shutil.copy(CONFIG_EXAMPLE_FILE, CONFIG_FILE)
         CONFIG_FILE.chmod(0o600)
         raise BerthError(
             f"created {CONFIG_FILE.name} from {CONFIG_EXAMPLE_FILE.name}. Fill in its values, then run ./setup.sh again"
         )
-    config = {name: "" for name in read_env_file(CONFIG_EXAMPLE_FILE)} | read_env_file(CONFIG_FILE)
+    config = read_env_file(CONFIG_EXAMPLE_FILE) | read_env_file(CONFIG_FILE)
     empty_names = sorted(name for name, value in config.items() if not value and name not in OPTIONAL_CONFIG_NAMES)
     if empty_names:
         raise BerthError(f"{CONFIG_FILE.name} has no value for: {', '.join(empty_names)}")
+    if bool(config["GITLAB_USERNAME"]) != bool(config["GITLAB_TOKEN"]):
+        raise BerthError(f"{CONFIG_FILE.name} must set both GITLAB_USERNAME and GITLAB_TOKEN, or neither")
     return config
 
 
@@ -148,7 +165,108 @@ def build_target(folder: Path) -> Target:
             stack_name=f"berth-{parts[1]}",
             unit_file=unit_file if unit_file.is_file() else None,
         )
-    return Target(label=f"{parts[1]} {parts[2]}", folder=folder, stack_name=f"{parts[1]}-{parts[2]}")
+    # The folder is projects/<project>/<env>/<app>; the stack is named <project>-<app>-<env>.
+    project, env, app = parts[1], parts[2], parts[3]
+    return Target(
+        label=f"{project} {env} {app}",
+        folder=folder,
+        stack_name=f"{project}-{app}-{env}",
+        network_name=f"{project}-{env}",
+    )
+
+
+def is_stack_folder(folder: Path) -> bool:
+    return (folder / COMPOSE_FILE).is_file() or (folder / SOURCE_FILE).is_file()
+
+
+def read_source(target: Target) -> dict[str, str] | None:
+    """Where a repository app comes from. None for an app with its own Compose file."""
+    source_file = target.folder / SOURCE_FILE
+    if not source_file.is_file():
+        return None
+    source = read_env_file(source_file)
+    empty_names = [name for name in SOURCE_NAMES if not source.get(name)]
+    if empty_names:
+        raise BerthError(f"{source_file.relative_to(ROOT)} has no value for: {', '.join(empty_names)}")
+    return source
+
+
+def find_stack_file(target: Target) -> Path:
+    source = read_source(target)
+    if source is None:
+        return target.folder / COMPOSE_FILE
+    repo_dir = (target.folder / REPO_DIR).resolve()
+    stack_file = (repo_dir / source["STACK_FILE"]).resolve()
+    if repo_dir not in stack_file.parents:
+        raise BerthError(f"STACK_FILE must be a path inside the repository, not {source['STACK_FILE']}")
+    return stack_file
+
+
+def build_stack_env(target: Target) -> dict[str, str]:
+    """The environment for Docker commands, so a stack file can use ${NAME}.
+
+    It holds every value in the app's .env, plus BERTH_* names that describe the app.
+    """
+    env_file = target.folder / ENV_FILE
+    stack_env = os.environ | (read_env_file(env_file) if env_file.is_file() else {})
+    if target.network_name:
+        project, env, app = target.label.split()
+        stack_env |= {
+            "BERTH_PROJECT": project,
+            "BERTH_ENV": env,
+            "BERTH_APP": app,
+            "BERTH_STACK": target.stack_name,
+            "BERTH_NETWORK": target.network_name,
+        }
+    return stack_env
+
+
+def build_git_command(config: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """The `git` command and environment that carry the GitLab token."""
+    command = ["git"]
+    # Fail on a missing credential instead of waiting at a prompt nobody will see.
+    env = os.environ | {"GIT_TERMINAL_PROMPT": "0"}
+    if config["GITLAB_TOKEN"]:
+        # The token is handed to Git through the environment, for the GitLab host only, and is never
+        # written to the repository's config or shown in a command line.
+        scope = f"credential.https://{config['GITLAB_HOST']}.helper"
+        helper = '!f() { echo "username=$BERTH_GIT_USERNAME"; echo "password=$BERTH_GIT_TOKEN"; }; f'
+        command += ["-c", f"{scope}=", "-c", f"{scope}={helper}"]
+        env |= {"BERTH_GIT_USERNAME": config["GITLAB_USERNAME"], "BERTH_GIT_TOKEN": config["GITLAB_TOKEN"]}
+    return command, env
+
+
+def run_git(config: dict[str, str], *args: str, cwd: Path | None = None) -> str:
+    command, env = build_git_command(config)
+    result = subprocess.run([*command, *args], cwd=cwd, env=env, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise BerthError(f"git {args[0]} failed: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def sync_repo(target: Target, source: dict[str, str]) -> None:
+    """Make the app's checkout match the tip of its branch, discarding anything else in it."""
+    config = load_config()
+    repo_dir = target.folder / REPO_DIR
+    url, branch = source["REPO_URL"], source["REPO_BRANCH"]
+    if not (repo_dir / ".git").is_dir():
+        run_git(config, "clone", "--depth", "1", "--branch", branch, url, str(repo_dir))
+    else:
+        run_git(config, "remote", "set-url", "origin", url, cwd=repo_dir)
+        run_git(config, "fetch", "--depth", "1", "origin", branch, cwd=repo_dir)
+        run_git(config, "checkout", "--force", "-B", branch, "FETCH_HEAD", cwd=repo_dir)
+    commit = run_git(config, "log", "-1", "--format=%h %s", cwd=repo_dir)
+    print(f"Pulled {branch} at {commit}")
+
+    stack_file = find_stack_file(target)
+    if not stack_file.is_file():
+        raise BerthError(f"branch {branch} of {url} has no {source['STACK_FILE']}")
+    # The app's secrets live outside the repository; a stack file reaches them as `env_file: .env`.
+    env_file = target.folder / ENV_FILE
+    if env_file.is_file():
+        placed_env_file = stack_file.parent / ENV_FILE
+        shutil.copy2(env_file, placed_env_file)
+        placed_env_file.chmod(0o600)
 
 
 def resolve_target(names: list[str]) -> Target:
@@ -156,22 +274,22 @@ def resolve_target(names: list[str]) -> Target:
         validate_name(name)
     if len(names) == 1:
         folder = CORE_DIR / names[0]
-    elif len(names) == 2:
-        folder = APPS_DIR / names[0] / names[1]
+    elif len(names) == 3:
+        folder = PROJECTS_DIR / names[0] / names[1] / names[2]
     else:
-        raise BerthError("a target is '<core-service>' or '<app> <env>'")
+        raise BerthError("a target is '<core-service>' or '<project> <env> <app>'")
     target = build_target(folder)
-    if target.unit_file is None and not (folder / COMPOSE_FILE).is_file():
-        raise BerthError(f"no {COMPOSE_FILE} or systemd unit in {folder.relative_to(ROOT)}")
+    if target.unit_file is None and not is_stack_folder(folder):
+        raise BerthError(f"nothing to deploy in {folder.relative_to(ROOT)}: no {COMPOSE_FILE}, {SOURCE_FILE} or systemd unit")
     return target
 
 
 def list_targets() -> list[Target]:
     core_targets = [build_target(folder) for folder in sorted(CORE_DIR.glob("*")) if folder.is_dir()]
-    app_folders = sorted(compose_file.parent for compose_file in APPS_DIR.glob(f"*/*/{COMPOSE_FILE}"))
-    return [
-        target for target in core_targets if target.unit_file or (target.folder / COMPOSE_FILE).is_file()
-    ] + [build_target(folder) for folder in app_folders]
+    app_folders = sorted(folder for folder in PROJECTS_DIR.glob("*/*/*") if is_stack_folder(folder))
+    return [target for target in core_targets if target.unit_file or is_stack_folder(target.folder)] + [
+        build_target(folder) for folder in app_folders
+    ]
 
 
 def require_manager() -> None:
@@ -186,26 +304,36 @@ def read_node_names() -> list[str]:
     return sorted(read_docker("node", "ls", "--format", "{{.Hostname}}").split())
 
 
-def ensure_proxy_network() -> None:
+def ensure_overlay_network(network_name: str) -> None:
     inspected = subprocess.run(
-        ["docker", "network", "inspect", PROXY_NETWORK, "--format", "{{.Scope}}"],
+        ["docker", "network", "inspect", network_name, "--format", "{{.Scope}}"],
         capture_output=True, text=True,
     )
     if inspected.returncode == 0:
         if inspected.stdout.strip() != "swarm":
-            raise BerthError(f"network {PROXY_NETWORK} exists but is not a swarm overlay; remove it and retry")
+            raise BerthError(f"network {network_name} exists but is not a swarm overlay; remove it and retry")
         return
     read_docker(
         "network", "create", "--driver", "overlay", "--attachable",
         # Docker takes the 50-byte overlay header off the link MTU itself.
-        "--opt", f"com.docker.network.driver.mtu={load_config()['SWARM_LINK_MTU_BYTES']}", PROXY_NETWORK,
+        "--opt", f"com.docker.network.driver.mtu={load_config()['SWARM_LINK_MTU_BYTES']}", network_name,
     )
+
+
+def ensure_target_networks(target: Target) -> None:
+    ensure_overlay_network(PROXY_NETWORK)
+    if target.network_name:
+        ensure_overlay_network(target.network_name)
 
 
 def read_stack_config(target: Target) -> dict:
     """The Compose file as Docker resolves it, with full volume names."""
+    stack_file = find_stack_file(target)
+    if not stack_file.is_file():
+        raise BerthError(f"{target.label} has no stack file yet. Deploy it first: berth deploy {target.label}")
     output = read_docker(
-        "compose", "--project-name", target.stack_name, "config", "--format", "json", cwd=target.folder
+        "compose", "--project-name", target.stack_name, "--file", stack_file.name, "config", "--format", "json",
+        cwd=stack_file.parent, env=build_stack_env(target),
     )
     return json.loads(output)
 
@@ -247,10 +375,13 @@ def read_desired_replica_count(service: dict) -> int | None:
 
 def read_domains(target: Target) -> list[str]:
     # A host service has no Compose file; its domain, if it has one, is a route file named after it.
-    source = ROUTES_DIR / f"{target.label}.yml" if target.unit_file else target.folder / COMPOSE_FILE
-    if not source.is_file():
+    rules_file = ROUTES_DIR / f"{target.label}.yml" if target.unit_file else find_stack_file(target)
+    if not rules_file.is_file():
         return []
-    return sorted(set(HOST_RULE_PATTERN.findall(source.read_text())))
+    # A stack file may name its domain as ${NAME}, filled from the app's .env.
+    values = build_stack_env(target)
+    rules_text = re.sub(r"\$\{(\w+)\}", lambda match: values.get(match.group(1), match.group(0)), rules_file.read_text())
+    return sorted(set(HOST_RULE_PATTERN.findall(rules_text)))
 
 
 def run_systemctl(*args: str) -> None:
@@ -334,21 +465,30 @@ def create_backup_folder(target: Target) -> Path:
     """A new timestamped folder holding a copy of every file in the target's folder."""
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     destination = BACKUPS_DIR / target.folder.relative_to(ROOT) / timestamp
-    shutil.copytree(target.folder, destination)
+    # A repository checkout is not config; Git already has it.
+    shutil.copytree(target.folder, destination, ignore=shutil.ignore_patterns(REPO_DIR))
     destination.chmod(0o700)
     return destination
 
 
-def create_app(app: str, env: str, template: str, values: dict[str, str | None]) -> None:
-    validate_name(app)
-    validate_name(env)
+def create_app(project: str, env: str, app: str, template: str, values: dict[str, str | None]) -> None:
+    for name in (project, env, app):
+        validate_name(name)
     template_dir = APP_TEMPLATES_DIR / template
     if not template_dir.is_dir():
         available = ", ".join(sorted(path.name for path in APP_TEMPLATES_DIR.iterdir() if path.is_dir()))
         raise BerthError(f"no template '{template}'. Available: {available}")
-    folder = APPS_DIR / app / env
+    folder = PROJECTS_DIR / project / env / app
     if folder.exists():
         raise BerthError(f"{folder.relative_to(ROOT)} already exists")
+    new_target = build_target(folder)
+    stack_name = new_target.stack_name
+    if new_target.network_name == PROXY_NETWORK:
+        raise BerthError(f"project '{project}' with environment '{env}' would reuse the network name {PROXY_NETWORK}")
+    # Names joined by dashes can collide: project "shop-api" with app "v2" and project "shop" with app "api-v2".
+    for target in list_targets():
+        if target.stack_name == stack_name:
+            raise BerthError(f"'{target.label}' already uses the stack name {stack_name}; pick another name")
 
     require_manager()
     node_names = read_node_names()
@@ -358,9 +498,17 @@ def create_app(app: str, env: str, template: str, values: dict[str, str | None])
         raise BerthError(f"no node '{values['node']}' in the swarm. Nodes: {', '.join(node_names)}")
 
     # Render everything before writing, so a missing value leaves no half-made folder.
-    rendered, missing = render_template(template_dir, {**values, "app": app, "env": env})
+    rendered, missing = render_template(
+        template_dir,
+        {
+            **values, "project": project, "env": env, "app": app, "stack": stack_name,
+            "network": new_target.network_name,
+            # A fresh random secret for templates that need one, such as a database password.
+            "password": secrets.token_urlsafe(24),
+        },
+    )
     if missing:
-        flags = ", ".join(f"--{name}" for name in sorted(missing))
+        flags = ", ".join(f"--{name.replace('_', '-')}" for name in sorted(missing))
         raise BerthError(f"template '{template}' needs {flags}")
 
     for relative_path, text in rendered.items():
@@ -369,9 +517,28 @@ def create_app(app: str, env: str, template: str, values: dict[str, str | None])
         destination.write_text(text)
         if destination.name == ENV_FILE:
             destination.chmod(0o600)
+
+    target = build_target(folder)
+    source = read_source(target)
+    if source is None:
+        print(
+            f"Created {folder.relative_to(ROOT)}, pinned to node {values['node']}. "
+            f"Edit it, then run: berth deploy {project} {env} {app}"
+        )
+        return
+    # Clone now, so a wrong URL, branch or stack file path fails here and leaves nothing behind.
+    try:
+        sync_repo(target, source)
+    except BerthError:
+        shutil.rmtree(folder)
+        # Drop the project and environment folders too if this app was their first.
+        for parent in (folder.parent, folder.parent.parent):
+            if not any(parent.iterdir()):
+                parent.rmdir()
+        raise
     print(
-        f"Created {folder.relative_to(ROOT)}, pinned to node {values['node']}. "
-        f"Edit it, then run: berth deploy {app} {env}"
+        f"Created {folder.relative_to(ROOT)} from {source['REPO_URL']}. "
+        f"Put its secrets in {ENV_FILE}, then run: berth deploy {project} {env} {app}"
     )
 
 
@@ -426,16 +593,24 @@ def deploy_target(target: Target, timeout_seconds: int) -> None:
         deploy_unit(target, timeout_seconds)
         return
     require_manager()
-    ensure_proxy_network()
+    ensure_target_networks(target)
+    source = read_source(target)
+    if source:
+        sync_repo(target, source)
+    stack_file = find_stack_file(target)
+    stack_env = build_stack_env(target)
     config = read_stack_config(target)
     # An image built here exists on this node only; other nodes need a registry image.
     if any("build" in service for service in config["services"].values()):
-        run_docker("compose", "--project-name", target.stack_name, "build", cwd=target.folder)
+        run_docker(
+            "compose", "--project-name", target.stack_name, "--file", stack_file.name, "build",
+            cwd=stack_file.parent, env=stack_env,
+        )
 
     earlier_update_starts = read_update_starts(target.stack_name)
     run_docker(
-        "stack", "deploy", "--compose-file", COMPOSE_FILE, "--with-registry-auth", "--prune",
-        "--detach=true", target.stack_name, cwd=target.folder,
+        "stack", "deploy", "--compose-file", stack_file.name, "--with-registry-auth", "--prune",
+        "--detach=true", target.stack_name, cwd=stack_file.parent, env=stack_env,
     )
     print(f"Waiting for {target.label} to come up...")
     wait_until_converged(target, earlier_update_starts, timeout_seconds)
@@ -488,7 +663,7 @@ def show_status() -> None:
             node_names = ", ".join(sorted({task["Node"] for task in running_tasks})) or "-"
         rows.append((target.label, state, node_names, ", ".join(read_domains(target)) or "-"))
     if len(rows) == 1:
-        print("No targets yet. Create one with: berth create <app> <env> --image <image> --domain <domain>")
+        print("No targets yet. Create one with: berth create <project> <env> <app> --image <image> --domain <domain>")
         return
     widths = [max(len(row[column]) for row in rows) for column in range(3)]
     for label, state, node_names, domains in rows:
@@ -596,7 +771,7 @@ def backup_target(target: Target) -> None:
         print(f"Backed up config to {destination.relative_to(ROOT)}")
         return
     require_manager()
-    ensure_proxy_network()
+    ensure_target_networks(target)
     archives = plan_volume_archives(read_stack_config(target))
     destination = create_backup_folder(target)
 
@@ -671,6 +846,20 @@ def install_code_server(version: str) -> None:
         raise BerthError(f"could not install code-server {version}:\n{installed.stderr.decode().strip()}")
 
 
+def ensure_registry_login(config: dict[str, str]) -> None:
+    """Log Docker in to the GitLab registry, so every node can pull private images."""
+    if not config["GITLAB_TOKEN"]:
+        print("No GitLab token in berth.env: only public repositories and images will work")
+        return
+    logged_in = subprocess.run(
+        ["docker", "login", config["GITLAB_REGISTRY"], "--username", config["GITLAB_USERNAME"], "--password-stdin"],
+        input=config["GITLAB_TOKEN"], capture_output=True, text=True,
+    )
+    if logged_in.returncode != 0:
+        raise BerthError(f"could not log in to {config['GITLAB_REGISTRY']}: {logged_in.stderr.strip()}")
+    print(f"Logged in to {config['GITLAB_REGISTRY']} as {config['GITLAB_USERNAME']}")
+
+
 def enable_linger() -> None:
     """Let this user's services start at boot, without anyone logging in."""
     user_name = getpass.getuser()
@@ -728,8 +917,9 @@ def set_up_machine() -> None:
     CONFIG_FILE.chmod(0o600)
     Path(__file__).resolve().chmod(0o755)
     require_docker()
+    ensure_registry_login(config)
     ensure_swarm(config["BERTH_NODE_ADDRESS"])
-    ensure_proxy_network()
+    ensure_overlay_network(PROXY_NETWORK)
     install_code_server(config["CODE_SERVER_VERSION"])
     enable_linger()
     changed_names = render_core(config)
@@ -767,8 +957,87 @@ def set_up_machine() -> None:
         "\nBerth is set up.\n"
         f"  code-server: {scheme}://{config['CODE_SERVER_DOMAIN']}\n"
         f"  also at:     http://{config['BERTH_NODE_ADDRESS']}:{config['CODE_SERVER_PORT']}\n"
+        f"  hooks:       {scheme}://{config['HOOK_DOMAIN']} (berth hook <project> <env> <app> shows an app's hook)\n"
         "  next:        berth status"
     )
+
+
+def build_hook_token(secret: str, names: list[str]) -> str:
+    """Each app gets its own token, so a leaked one can redeploy only that app."""
+    return hmac.new(secret.encode(), "/".join(names).encode(), hashlib.sha256).hexdigest()
+
+
+def show_hook(names: list[str]) -> None:
+    resolve_target(names)
+    config = load_config()
+    scheme = "https" if config["TRAEFIK_ACME_EMAIL"] else "http"
+    url = f"{scheme}://{config['HOOK_DOMAIN']}/deploy/{'/'.join(names)}"
+    token = build_hook_token(config["HOOK_SECRET"], names)
+    print(
+        f"URL:    {url}\n"
+        f"Token:  {token}\n\n"
+        "A POST with the token redeploys the app and answers 200 only once it is running:\n\n"
+        f'  curl --fail-with-body -sS -X POST -H "Authorization: Bearer {token}" {url}'
+    )
+
+
+class HookHandler(http.server.BaseHTTPRequestHandler):
+    """Answers POST /deploy/<project>/<env>/<app> by running `berth deploy <project> <env> <app>`."""
+
+    secret = ""
+    # One deploy per target at a time; a second request for the same target waits its turn.
+    target_locks: dict[str, threading.Lock] = {}
+    target_locks_guard = threading.Lock()
+
+    def respond(self, status: int, text: str) -> None:
+        body = (text.rstrip() + "\n").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self.respond(405, "use POST /deploy/<project>/<env>/<app>")
+
+    def do_POST(self) -> None:
+        parts = self.path.strip("/").split("/")
+        if len(parts) != 4 or parts[0] != "deploy" or not all(NAME_PATTERN.match(part) for part in parts[1:]):
+            self.respond(404, "use POST /deploy/<project>/<env>/<app>")
+            return
+        names = parts[1:]
+        label = " ".join(names)
+        # The token is checked before the target, so a wrong token learns nothing about which apps exist.
+        expected_header = f"Bearer {build_hook_token(self.secret, names)}"
+        if not hmac.compare_digest(self.headers.get("Authorization", ""), expected_header):
+            self.respond(401, "missing or wrong token")
+            return
+        if not is_stack_folder(PROJECTS_DIR.joinpath(*names)):
+            self.respond(404, f"no app '{label}'")
+            return
+
+        with self.target_locks_guard:
+            target_lock = self.target_locks.setdefault(label, threading.Lock())
+        with target_lock:
+            deployed = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "deploy", *names],
+                capture_output=True, text=True,
+            )
+        output = (deployed.stdout + deployed.stderr).strip()
+        print(f"deploy {label}: {'ok' if deployed.returncode == 0 else 'FAILED'}", flush=True)
+        self.respond(200 if deployed.returncode == 0 else 500, output)
+
+
+def serve_hooks() -> None:
+    config = load_config()
+    HookHandler.secret = config["HOOK_SECRET"]
+    address = (config["BERTH_NODE_ADDRESS"], int(config["HOOK_PORT"]))
+    server = http.server.ThreadingHTTPServer(address, HookHandler)
+    print(f"Listening for deploy hooks on {address[0]}:{address[1]}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -776,15 +1045,19 @@ def build_parser() -> argparse.ArgumentParser:
         prog="berth", description="Deploy apps that are folders of Compose files to a Docker Swarm."
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    target_help = "'<core-service>' or '<app> <env>'"
+    target_help = "'<core-service>' or '<project> <env> <app>'"
 
     commands.add_parser("setup", help="prepare this machine from berth.env; safe to run again")
 
     create = commands.add_parser("create", help="scaffold a new app folder from a template")
-    create.add_argument("app")
+    create.add_argument("project")
     create.add_argument("env")
-    create.add_argument("--template", default="web", help="folder under templates/apps/ (default: web)")
-    create.add_argument("--image", help="image to run, for example registry.gitlab.com/group/project:prod")
+    create.add_argument("app")
+    create.add_argument("--repo", help="Git repository the app comes from, as an https URL")
+    create.add_argument("--branch", help="branch of that repository to deploy")
+    create.add_argument("--stack-file", help="path of the stack file inside that repository")
+    create.add_argument("--template", help="folder under templates/apps/ (default: repo with --repo, else web)")
+    create.add_argument("--image", help="without --repo: image to run, for example registry.gitlab.com/group/project:prod")
     create.add_argument("--domain", help="domain Traefik routes to the app")
     create.add_argument("--port", default="80", help="port the app listens on in its container (default: 80)")
     create.add_argument("--node", help="node to pin the app to (default: this machine)")
@@ -810,6 +1083,13 @@ def build_parser() -> argparse.ArgumentParser:
     backup = commands.add_parser("backup", help="archive the target's config and volumes")
     backup.add_argument("target", nargs="+", help=target_help)
 
+    hook = commands.add_parser("hook", help="show the URL and token that redeploy an app from outside")
+    hook.add_argument("project")
+    hook.add_argument("env")
+    hook.add_argument("app")
+
+    commands.add_parser("serve-hooks", help="run the deploy hook server; the hook-server service runs this")
+
     return parser
 
 
@@ -819,8 +1099,12 @@ def main() -> int:
         if args.command == "setup":
             set_up_machine()
         elif args.command == "create":
-            values = {"image": args.image, "domain": args.domain, "port": args.port, "node": args.node}
-            create_app(args.app, args.env, args.template, values)
+            values = {
+                "image": args.image, "domain": args.domain, "port": args.port, "node": args.node,
+                "repo": args.repo, "branch": args.branch, "stack_file": args.stack_file,
+            }
+            template = args.template or ("repo" if args.repo else "web")
+            create_app(args.project, args.env, args.app, template, values)
         elif args.command == "deploy":
             deploy_target(resolve_target(args.target), args.timeout_seconds)
         elif args.command == "restart":
@@ -833,6 +1117,10 @@ def main() -> int:
             follow_logs(resolve_target(args.target), args.tail)
         elif args.command == "backup":
             backup_target(resolve_target(args.target))
+        elif args.command == "hook":
+            show_hook([args.project, args.env, args.app])
+        elif args.command == "serve-hooks":
+            serve_hooks()
     except BerthError as error:
         print(f"berth: {error}", file=sys.stderr)
         return 1

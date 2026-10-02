@@ -1,0 +1,52 @@
+# Kafka for {{project}} ({{env}}): one broker that is also its own controller
+# (KRaft mode, no ZooKeeper).
+#
+# Other apps of {{project}} ({{env}}) reach it at kafka:9092. It has no login,
+# and is not reachable from outside the project's network.
+#
+# With one broker, every topic has one copy of its data.
+
+services:
+  kafka:
+    image: apache/kafka:4.1.0
+    env_file: .env
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      # The address clients are told to connect to. `kafka` is this service's
+      # name on the project's network.
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      # One broker can only hold one copy of each internal topic.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - data:/var/lib/kafka/data
+    networks:
+      - project
+    # Time to flush logs and shut down cleanly.
+    stop_grace_period: 1m
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    deploy:
+      placement:
+        constraints:
+          # The data volume lives on this node, so the broker must stay on it.
+          - node.hostname == {{node}}
+
+networks:
+  project:
+    name: {{network}}
+    external: true
+
+volumes:
+  data:

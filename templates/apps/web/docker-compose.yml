@@ -3,7 +3,10 @@ services:
     image: {{image}}
     env_file: .env
     networks:
+      # Traefik reaches the app over berth-proxy.
       - berth-proxy
+      # The app reaches the other apps of {{project}} ({{env}}) by name over this one.
+      - project
     deploy:
       placement:
         constraints:
@@ -18,9 +21,12 @@ services:
         traefik.enable: "true"
         # Route through the swarm's own load balancer, which follows tasks as they move.
         traefik.swarm.lbswarm: "true"
-        traefik.http.routers.{{app}}-{{env}}.rule: Host(`{{domain}}`)
-        traefik.http.services.{{app}}-{{env}}.loadbalancer.server.port: "{{port}}"
+        traefik.http.routers.{{stack}}.rule: Host(`{{domain}}`)
+        traefik.http.services.{{stack}}.loadbalancer.server.port: "{{port}}"
 
 networks:
   berth-proxy:
+    external: true
+  project:
+    name: {{network}}
     external: true
