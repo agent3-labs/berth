@@ -33,7 +33,8 @@ What it does, in order:
 6. Writes `core/` from `templates/core/` and `berth.env`.
 7. Puts the `berth` command in `~/.local/bin`, or in `/usr/local/bin` when
    run as root, whose PATH has no `~/.local/bin`.
-8. Starts Traefik, code-server, the hook server, the daily backup timer and
+8. Installs the Berth extension into code-server.
+9. Starts Traefik, code-server, the hook server, the daily backup timer and
    the status agents, restarting each only if its config changed.
 
 What it does not do: install Docker, set up the private network between your
@@ -155,6 +156,7 @@ them.
 | `berth stop <project> <env> <app>` | Removes the app's stack and keeps its data |
 | `berth status` | Shows every target, its state, its node, its last backup and its domains |
 | `berth refresh` | Rewrites the status folder now |
+| `berth extension` | Builds the VS Code extension's package and says how to install it |
 | `berth logs <project> <env> <app>` | Follows the app's logs |
 | `berth backup <project> <env> <app>` | Backs up the app's config and data. `--all` does every target |
 | `berth restore <project> <env> <app>` | Puts the app's data back from a backup |
@@ -541,6 +543,28 @@ each round. Use it for what Berth cannot know: a queue's depth, a private
 network's peers.
 
 History older than `STATUS_HISTORY_DAYS` is deleted.
+
+## The extension
+
+`extension/` is a VS Code extension that shows the status folder: a Berth
+icon in the side bar with every node, app and site, a status bar item that
+says "all good" or how many problems there are, a page with charts for each
+thing, and buttons that run `berth` commands in a terminal. It reads the
+status folder and never writes to it. Its own README says more.
+
+Setup installs it into the code-server it runs, so a new server has it with no
+extra step. Reload an open code-server window after an update to load the new
+version.
+
+For another VS Code that opens this folder, for example over SSH:
+
+```sh
+berth extension
+```
+
+builds `dist/berth.dashboard-<version>.vsix` and prints the command that
+installs it. The package is built by Berth itself; the extension is plain
+JavaScript with nothing to compile, so the server needs no Node.
 
 ## Adding a node
 

@@ -19,6 +19,29 @@ check:
     - python -m py_compile scripts/berth.py
     - python scripts/berth.py --help > /dev/null
     - for script in setup.sh scripts/*.sh; do sh -n "$script"; done
+    - python -m py_compile templates/core/status-agent/agent.py
+    # The extension's package, built the way a server builds it, and kept as
+    # this job's artifact for a VS Code that is not the server's own.
+    - python scripts/berth.py extension
+  artifacts:
+    paths:
+      - dist/*.vsix
+    expire_in: 30 days
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+
+# The editor extension: its tests and its type check need Node, and nothing
+# else here does. The tests run without VS Code.
+extension:
+  stage: test
+  image: node:22-alpine
+  interruptible: true
+  script:
+    - cd extension
+    - npm ci --no-audit --no-fund
+    - npm test
+    - npm run check
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH'

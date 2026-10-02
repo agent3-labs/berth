@@ -30,9 +30,11 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 # Worked out once, at start. `berth` on the PATH is a link to this file, and setup replaces that
 # link, so resolving it later, in the moment the link is gone, yields the link's own path.
@@ -47,6 +49,11 @@ BACKUPS_DIR = ROOT / "backups"
 STATUS_DIR = ROOT / "status"
 # Programs of this machine's own whose JSON output joins the status folder.
 COLLECTORS_DIR = ROOT / "collectors"
+# The editor extension that shows the status folder, and where its package is built.
+EXTENSION_DIR = ROOT / "extension"
+DIST_DIR = ROOT / "dist"
+# What of the extension's folder goes into its package. Tests and tooling stay out.
+EXTENSION_PACKAGED_PATHS = ("package.json", "README.md", "src", "media")
 ROUTES_DIR = CORE_DIR / "traefik" / "routes"
 
 # This machine's settings. The example file lists every name; all but these need a value.
@@ -110,6 +117,8 @@ DOCKER_SOCKET = "/var/run/docker.sock"
 # What the node agents' token is made from, the way each hook's is.
 STATUS_HOOK_NAMES = ["status"]
 STATUS_REPORT_BYTES_MAX = 2 * 1024 * 1024
+# How Berth names itself when it asks a domain for its front page.
+STATUS_USER_AGENT = "berth-status"
 STATUS_REQUEST_TIMEOUT_SECONDS = 10
 STATUS_RETRY_SECONDS = 10
 # A node whose agent has missed this many rounds is treated as not reporting.
@@ -129,6 +138,10 @@ RECENT_FAILURE_COUNT_PROBLEM = 3
 BACKUP_STALE_SECONDS = 36 * 3600
 BACKUPS_TARGET_LABEL = "backups"
 NODE_NAME_PATTERN_TEXT = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$"
+VSIX_CONTENT_TYPES = {
+    ".json": "application/json", ".js": "application/javascript", ".css": "text/css", ".svg": "image/svg+xml",
+    ".md": "text/markdown", ".vsixmanifest": "text/xml",
+}
 
 POLL_INTERVAL_SECONDS = 2
 # A deploy counts as converged once every poll in a row agrees, so a crash loop is not a success.
@@ -1369,6 +1382,85 @@ def install_code_server(version: str) -> None:
         raise BerthError(f"could not install code-server {version}:\n{installed.stderr.decode().strip()}")
 
 
+def pack_extension() -> Path:
+    """Build the editor extension's package, a .vsix, from the extension folder, and return where it is.
+
+    A .vsix is a zip with the extension under extension/ and two small files that describe it.
+    The extension is plain JavaScript with nothing to compile, so this needs no Node.
+    """
+    manifest = json.loads((EXTENSION_DIR / "package.json").read_text())
+    extension_id = f"{manifest['publisher']}.{manifest['name']}"
+    description = xml_escape(manifest["description"])
+    package_manifest = f"""<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
+  <Metadata>
+    <Identity Language="en-US" Id="{manifest['name']}" Version="{manifest['version']}" Publisher="{manifest['publisher']}" />
+    <DisplayName>{xml_escape(manifest['displayName'])}</DisplayName>
+    <Description xml:space="preserve">{description}</Description>
+    <Categories>{",".join(manifest.get("categories", []))}</Categories>
+    <Properties>
+      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="{manifest['engines']['vscode']}" />
+      <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="{",".join(manifest.get("extensionKind", []))}" />
+    </Properties>
+  </Metadata>
+  <Installation>
+    <InstallationTarget Id="Microsoft.VisualStudio.Code" />
+  </Installation>
+  <Dependencies />
+  <Assets>
+    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
+  </Assets>
+</PackageManifest>
+"""
+    files = sorted(
+        file
+        for packaged_path in EXTENSION_PACKAGED_PATHS
+        for file in ([EXTENSION_DIR / packaged_path] if (EXTENSION_DIR / packaged_path).is_file() else (EXTENSION_DIR / packaged_path).rglob("*"))
+        if file.is_file()
+    )
+    suffixes = sorted({file.suffix for file in files if file.suffix} | {".vsixmanifest"})
+    content_types = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        + "".join(
+            f'<Default Extension="{suffix}" ContentType="{VSIX_CONTENT_TYPES.get(suffix, "application/octet-stream")}" />'
+            for suffix in suffixes
+        )
+        + "</Types>\n"
+    )
+    DIST_DIR.mkdir(exist_ok=True)
+    package = DIST_DIR / f"{extension_id}-{manifest['version']}.vsix"
+    with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("extension.vsixmanifest", package_manifest)
+        archive.writestr("[Content_Types].xml", content_types)
+        for file in files:
+            archive.write(file, f"extension/{file.relative_to(EXTENSION_DIR)}")
+    return package
+
+
+def install_extension() -> None:
+    """Put the extension into this machine's code-server, replacing whatever version is there."""
+    code_server = Path.home() / ".local" / "bin" / "code-server"
+    package = pack_extension()
+    installed = subprocess.run(
+        [str(code_server), "--config", str(CORE_DIR / "code-server" / "config.yaml"), "--install-extension", str(package), "--force"],
+        capture_output=True, text=True,
+    )
+    if installed.returncode != 0:
+        raise BerthError(f"could not install the Berth extension into code-server:\n{(installed.stdout + installed.stderr).strip()}")
+    print(f"Installed the Berth extension ({package.name}) into code-server. Reload an open window to load it")
+
+
+def show_extension() -> None:
+    package = pack_extension()
+    print(
+        f"Built {package.relative_to(ROOT)}\n\n"
+        "code-server on this machine gets it from setup. For another VS Code that opens this folder:\n\n"
+        f"  code --install-extension {package}"
+    )
+
+
 def ensure_registry_login(config: dict[str, str]) -> None:
     """Log Docker in to the GitLab registry, so every node can pull private images."""
     if not config["GITLAB_TOKEN"]:
@@ -1455,6 +1547,7 @@ def set_up_machine() -> None:
     enable_linger()
     changed_names = render_core(config)
     link_command()
+    install_extension()
 
     core_targets = [target for target in list_targets() if target.folder.parent == CORE_DIR]
     for target in core_targets:
@@ -1882,7 +1975,7 @@ def check_site(domain: str, uses_https: bool) -> dict:
     connection = connection_class(domain, timeout=STATUS_REQUEST_TIMEOUT_SECONDS)
     started = time.monotonic()
     try:
-        connection.request("GET", "/", headers={"User-Agent": "berth-status"})
+        connection.request("GET", "/", headers={"User-Agent": STATUS_USER_AGENT})
         response = connection.getresponse()
         response.read()
         site["status_code"] = response.status
@@ -2297,7 +2390,10 @@ class HookHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         # The node agents report every few seconds. Their lines would bury the deploys.
-        if self.path.strip("/") != "status/node":
+        # A request too broken to parse has no headers yet, and is worth a line.
+        headers = getattr(self, "headers", None)
+        is_own_check = headers is not None and headers.get("User-Agent") == STATUS_USER_AGENT
+        if self.path.strip("/") != "status/node" and not is_own_check:
             super().log_message(format, *args)
 
     def do_POST(self) -> None:
@@ -2402,6 +2498,8 @@ def build_parser() -> argparse.ArgumentParser:
     hook = commands.add_parser("hook", help="show the URL and token of a hook: an app's, or the one that updates Berth")
     hook.add_argument("names", nargs="+", metavar="name", help="'<project> <env> <app>', or 'update'")
 
+    commands.add_parser("extension", help="build the editor extension's package and say how to install it")
+
     commands.add_parser("serve-hooks", help="run the deploy hook server; the hook-server service runs this")
 
     return parser
@@ -2456,6 +2554,8 @@ def main() -> int:
             )
         elif args.command == "hook":
             show_hook(args.names)
+        elif args.command == "extension":
+            show_extension()
         elif args.command == "serve-hooks":
             serve_hooks()
     except BerthError as error:

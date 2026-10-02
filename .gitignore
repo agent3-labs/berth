@@ -8,6 +8,7 @@
 /projects/
 /backups/
 /status/
+/dist/
 /collectors/
 /.update-status.json
 

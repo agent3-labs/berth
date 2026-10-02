@@ -1,0 +1,444 @@
+/* The Berth page. Chrome follows the editor's theme; marks use a palette that
+   was checked against the light and the dark editor background. */
+
+/* On the body, not on the page inside it: the body's own colours use them too. */
+body {
+  --surface: var(--vscode-editor-background);
+  --text-primary: var(--vscode-foreground);
+  --text-secondary: var(--vscode-descriptionForeground);
+  --text-muted: var(--vscode-disabledForeground, var(--vscode-descriptionForeground));
+  --hairline: var(--vscode-editorWidget-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
+  --grid: rgba(128, 128, 128, 0.2);
+  --wash: rgba(128, 128, 128, 0.08);
+  /* One series per chart, so one colour: the palette's first slot. */
+  --series-1: #2a78d6;
+  /* Status colours. Always shown with an icon and a word, never alone. */
+  --status-ok: #0ca30c;
+  --status-warning: #fab219;
+  --status-problem: #d03b3b;
+  --status-muted: #898781;
+}
+
+body.vscode-dark,
+body.vscode-high-contrast:not(.vscode-high-contrast-light) {
+  --series-1: #3987e5;
+}
+
+body {
+  padding: 0;
+  font-family: var(--vscode-font-family, system-ui, -apple-system, "Segoe UI", sans-serif);
+  font-size: var(--vscode-font-size, 13px);
+  color: var(--text-primary);
+  background: var(--surface);
+}
+
+#page {
+  max-width: 1100px;
+  padding: 20px 24px 48px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+h2 {
+  margin: 28px 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.subtitle,
+.written {
+  color: var(--text-secondary);
+}
+
+.written {
+  margin-left: auto;
+}
+
+.back {
+  margin: 0 0 8px;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+}
+
+.link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--vscode-textLink-foreground);
+  text-align: left;
+}
+
+.link:hover,
+.link:focus-visible {
+  text-decoration: underline;
+}
+
+/* A state, a problem: an icon in the status colour beside a word in ink. */
+.state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.icon.ok { color: var(--status-ok); }
+.icon.warning { color: var(--status-warning); }
+.icon.problem { color: var(--status-problem); }
+.icon.muted { color: var(--status-muted); }
+
+.banner {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0 0 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--wash);
+}
+
+.problems {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.problems li {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 4px 0;
+}
+
+.problems .icon {
+  margin-top: 2px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.action {
+  padding: 4px 12px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 3px;
+  color: var(--vscode-button-secondaryForeground);
+  background: var(--vscode-button-secondaryBackground);
+}
+
+.action:hover {
+  background: var(--vscode-button-secondaryHoverBackground);
+}
+
+.action.primary {
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+}
+
+.action.primary:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.tile {
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+}
+
+.tile-label {
+  color: var(--text-secondary);
+}
+
+.tile-value {
+  margin-top: 4px;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.tile-note {
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+.groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.group {
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+}
+
+.group-title {
+  font-weight: 600;
+}
+
+.meter {
+  margin-top: 10px;
+}
+
+.meter-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.meter-value {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The unfilled track is a lighter step of the fill's own colour, so the
+   state reads across the whole bar. */
+.meter-track {
+  height: 6px;
+  margin-top: 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--meter-color) 20%, transparent);
+}
+
+.meter-fill {
+  height: 100%;
+  min-width: 2px;
+  border-radius: 3px;
+  background: var(--meter-color);
+}
+
+.meter.ok { --meter-color: var(--series-1); }
+.meter.warning { --meter-color: var(--status-warning); }
+.meter.problem { --meter-color: var(--status-problem); }
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 0;
+}
+
+.facts dt {
+  color: var(--text-secondary);
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The span of time, one row above every chart it applies to. */
+.ranges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 28px 0 0;
+}
+
+.range {
+  padding: 3px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 3px;
+  color: var(--text-secondary);
+  background: none;
+}
+
+.range:hover {
+  background: var(--wash);
+}
+
+.range[aria-pressed="true"] {
+  font-weight: 700;
+  color: var(--text-primary);
+  border-color: var(--text-secondary);
+}
+
+.charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.chart {
+  position: relative;
+  padding: 12px 14px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+}
+
+.chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.chart-title {
+  font-weight: 600;
+}
+
+.chart-toggle {
+  padding: 0;
+  border: 0;
+  color: var(--text-secondary);
+  background: none;
+}
+
+.chart-toggle:hover,
+.chart-toggle:focus-visible {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.chart svg {
+  display: block;
+  width: 100%;
+  margin-top: 8px;
+  overflow: visible;
+}
+
+.chart svg:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 2px;
+}
+
+.chart .grid {
+  stroke: var(--grid);
+  stroke-width: 1;
+}
+
+.chart .baseline {
+  stroke: var(--hairline);
+  stroke-width: 1;
+}
+
+.chart .tick {
+  fill: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart .line {
+  fill: none;
+  stroke: var(--series-1);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.chart .area {
+  fill: var(--series-1);
+  opacity: 0.1;
+}
+
+/* A dot wears a ring in the surface colour, so it stays clear where it sits on the line. */
+.chart .dot {
+  fill: var(--series-1);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.chart .end-label {
+  fill: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.chart .crosshair {
+  stroke: var(--text-muted);
+  stroke-width: 1;
+}
+
+.chart-empty {
+  padding: 36px 0;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.tooltip {
+  position: absolute;
+  z-index: 1;
+  padding: 5px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  background: var(--vscode-editorHoverWidget-background, var(--surface));
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.tooltip-value {
+  font-weight: 700;
+}
+
+.tooltip-time {
+  color: var(--text-secondary);
+}
+
+.table-wrap {
+  max-height: 260px;
+  margin-top: 8px;
+  overflow: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 5px 12px 5px 0;
+  border-bottom: 1px solid var(--grid);
+  text-align: left;
+  vertical-align: top;
+}
+
+th {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+td.number {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+pre.raw {
+  padding: 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  overflow: auto;
+  font-family: var(--vscode-editor-font-family, monospace);
+}
