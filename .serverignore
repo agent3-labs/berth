@@ -1,0 +1,21 @@
+# What a server's checkout leaves out.
+#
+# These are only needed to work on Berth itself, or are run from another
+# machine. `berth update` removes them from a server's folder and keeps them
+# out. They stay in the repository, and in Git on the server, so nothing that
+# needs them breaks: the extension's package is built from Git.
+#
+# One path a line, from the top of the repository. A folder ends with a slash.
+
+# The editor extension's source and tests. Servers get the built package.
+extension/
+
+# The pipeline, which runs on GitLab.
+.gitlab-ci.yml
+
+# Run from the pipeline or from your own machine, never on the server.
+scripts/request-update.sh
+scripts/send-ssh-key.sh
+
+# This list.
+.serverignore

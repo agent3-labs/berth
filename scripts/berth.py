@@ -26,6 +26,7 @@ import ssl
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -49,11 +50,13 @@ BACKUPS_DIR = ROOT / "backups"
 STATUS_DIR = ROOT / "status"
 # Programs of this machine's own whose JSON output joins the status folder.
 COLLECTORS_DIR = ROOT / "collectors"
-# The editor extension that shows the status folder, and where its package is built.
+# The editor extension that shows the status folder, and where `berth extension` puts its package.
 EXTENSION_DIR = ROOT / "extension"
 DIST_DIR = ROOT / "dist"
 # What of the extension's folder goes into its package. Tests and tooling stay out.
 EXTENSION_PACKAGED_PATHS = ("package.json", "README.md", "src", "media")
+# The repository's list of what a server's checkout leaves out.
+SERVER_IGNORE_FILE = ".serverignore"
 ROUTES_DIR = CORE_DIR / "traefik" / "routes"
 
 # This machine's settings. The example file lists every name; all but these need a value.
@@ -98,7 +101,9 @@ BACKUP_TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
 BACKUP_HELPER_TIMEOUT_SECONDS = 3600
 BACKUP_CHECK_TIMEOUT_SECONDS = 900
 # `berth update` records how it went here, for the hook that started it to report.
-UPDATE_STATUS_FILE = ROOT / ".update-status.json"
+UPDATE_STATUS_FILE = ROOT / "status" / "update.json"
+# Where that was kept before it moved into the status folder. Read once more, then removed.
+EARLIER_UPDATE_STATUS_FILE = ROOT / ".update-status.json"
 # The systemd unit a hook-started update runs in. Its own unit, so the update can restart the hook server.
 UPDATE_UNIT = "berth-update"
 # What the update hook's token is made from. An app's is made from three names, so the two cannot collide.
@@ -1382,13 +1387,42 @@ def install_code_server(version: str) -> None:
         raise BerthError(f"could not install code-server {version}:\n{installed.stderr.decode().strip()}")
 
 
-def pack_extension() -> Path:
-    """Build the editor extension's package, a .vsix, from the extension folder, and return where it is.
+def read_extension_files() -> dict[str, bytes]:
+    """The files that go into the extension's package, by their path inside the extension.
+
+    From the extension folder where there is one. A server's checkout leaves that folder out,
+    and there the files are read from Git, as committed.
+    """
+    if (EXTENSION_DIR / "package.json").is_file():
+        return {
+            str(file.relative_to(EXTENSION_DIR)): file.read_bytes()
+            for packaged_path in EXTENSION_PACKAGED_PATHS
+            for file in (
+                [EXTENSION_DIR / packaged_path]
+                if (EXTENSION_DIR / packaged_path).is_file()
+                else sorted((EXTENSION_DIR / packaged_path).rglob("*"))
+            )
+            if file.is_file()
+        }
+    folder = EXTENSION_DIR.name
+    listed = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "HEAD", "--", *(f"{folder}/{path}" for path in EXTENSION_PACKAGED_PATHS)],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    files = {path.removeprefix(f"{folder}/"): read_tracked_file(path) for path in listed.stdout.split()}
+    if listed.returncode != 0 or "package.json" not in files or None in files.values():
+        raise BerthError("the extension is neither in this folder nor in its Git history, so its package cannot be built")
+    return files
+
+
+def pack_extension(destination_dir: Path) -> Path:
+    """Build the editor extension's package, a .vsix, in the given folder, and return where it is.
 
     A .vsix is a zip with the extension under extension/ and two small files that describe it.
     The extension is plain JavaScript with nothing to compile, so this needs no Node.
     """
-    manifest = json.loads((EXTENSION_DIR / "package.json").read_text())
+    extension_files = read_extension_files()
+    manifest = json.loads(extension_files["package.json"])
     extension_id = f"{manifest['publisher']}.{manifest['name']}"
     description = xml_escape(manifest["description"])
     package_manifest = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -1413,13 +1447,7 @@ def pack_extension() -> Path:
   </Assets>
 </PackageManifest>
 """
-    files = sorted(
-        file
-        for packaged_path in EXTENSION_PACKAGED_PATHS
-        for file in ([EXTENSION_DIR / packaged_path] if (EXTENSION_DIR / packaged_path).is_file() else (EXTENSION_DIR / packaged_path).rglob("*"))
-        if file.is_file()
-    )
-    suffixes = sorted({file.suffix for file in files if file.suffix} | {".vsixmanifest"})
+    suffixes = sorted({Path(path).suffix for path in extension_files if Path(path).suffix} | {".vsixmanifest"})
     content_types = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -1429,31 +1457,33 @@ def pack_extension() -> Path:
         )
         + "</Types>\n"
     )
-    DIST_DIR.mkdir(exist_ok=True)
-    package = DIST_DIR / f"{extension_id}-{manifest['version']}.vsix"
+    destination_dir.mkdir(exist_ok=True)
+    package = destination_dir / f"{extension_id}-{manifest['version']}.vsix"
     with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("extension.vsixmanifest", package_manifest)
         archive.writestr("[Content_Types].xml", content_types)
-        for file in files:
-            archive.write(file, f"extension/{file.relative_to(EXTENSION_DIR)}")
+        for path in sorted(extension_files):
+            archive.writestr(f"extension/{path}", extension_files[path])
     return package
 
 
 def install_extension() -> None:
     """Put the extension into this machine's code-server, replacing whatever version is there."""
     code_server = Path.home() / ".local" / "bin" / "code-server"
-    package = pack_extension()
-    installed = subprocess.run(
-        [str(code_server), "--config", str(CORE_DIR / "code-server" / "config.yaml"), "--install-extension", str(package), "--force"],
-        capture_output=True, text=True,
-    )
+    # Built somewhere that is gone afterwards: code-server keeps its own copy, and this folder stays tidy.
+    with tempfile.TemporaryDirectory() as build_dir:
+        package = pack_extension(Path(build_dir))
+        installed = subprocess.run(
+            [str(code_server), "--config", str(CORE_DIR / "code-server" / "config.yaml"), "--install-extension", str(package), "--force"],
+            capture_output=True, text=True,
+        )
     if installed.returncode != 0:
         raise BerthError(f"could not install the Berth extension into code-server:\n{(installed.stdout + installed.stderr).strip()}")
     print(f"Installed the Berth extension ({package.name}) into code-server. Reload an open window to load it")
 
 
 def show_extension() -> None:
-    package = pack_extension()
+    package = pack_extension(DIST_DIR)
     print(
         f"Built {package.relative_to(ROOT)}\n\n"
         "code-server on this machine gets it from setup. For another VS Code that opens this folder:\n\n"
@@ -2190,13 +2220,54 @@ def refresh_status() -> None:
 
 def write_update_status(state: str, **details: str) -> None:
     status = {"state": state, "at": datetime.now().astimezone().isoformat(timespec="seconds"), **details}
+    UPDATE_STATUS_FILE.parent.mkdir(exist_ok=True)
     UPDATE_STATUS_FILE.write_text(json.dumps(status, indent=2) + "\n")
+    EARLIER_UPDATE_STATUS_FILE.unlink(missing_ok=True)
 
 
 def read_update_status() -> dict[str, str]:
-    if not UPDATE_STATUS_FILE.is_file():
-        return {"state": "never-run"}
-    return json.loads(UPDATE_STATUS_FILE.read_text())
+    # The earlier place is still read, because the update that moves the file is
+    # reported by a hook server that has already been restarted onto this code.
+    for status_file in (UPDATE_STATUS_FILE, EARLIER_UPDATE_STATUS_FILE):
+        if status_file.is_file():
+            return json.loads(status_file.read_text())
+    return {"state": "never-run"}
+
+
+def read_tracked_file(relative_path: str) -> bytes | None:
+    """A file of the repository as committed, whether or not this checkout holds it."""
+    shown = subprocess.run(["git", "show", f"HEAD:{relative_path}"], cwd=ROOT, capture_output=True)
+    return shown.stdout if shown.returncode == 0 else None
+
+
+def read_server_ignore() -> list[str]:
+    """The paths a server's checkout leaves out, from the repository's list."""
+    listed = read_tracked_file(SERVER_IGNORE_FILE)
+    if listed is None:
+        return []
+    lines = (line.strip() for line in listed.decode().splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def trim_checkout() -> None:
+    """Take out of this folder what the repository says a server has no use for.
+
+    Git keeps every file; only the folder stops showing them, and keeps not showing them as the
+    branch moves. `git sparse-checkout disable` brings them all back.
+    """
+    ignored_paths = read_server_ignore()
+    if not ignored_paths:
+        subprocess.run(["git", "sparse-checkout", "disable"], cwd=ROOT, capture_output=True)
+        return
+    # Everything, then each listed path taken away. Git reads these like lines of a .gitignore.
+    patterns = ["/*"] + [f"!/{path}" for path in ignored_paths]
+    trimmed = subprocess.run(
+        ["git", "sparse-checkout", "set", "--no-cone", "--stdin"],
+        cwd=ROOT, input="\n".join(patterns) + "\n", capture_output=True, text=True,
+    )
+    if trimmed.returncode != 0:
+        raise BerthError(f"could not trim this checkout: {trimmed.stderr.strip()}")
+    print(f"Left out of this folder, as {SERVER_IGNORE_FILE} lists: {', '.join(ignored_paths)}")
 
 
 def update_berth() -> None:
@@ -2220,6 +2291,7 @@ def update_berth() -> None:
             print(f"Already at the tip of {branch} ({commit[:8]})")
         else:
             print(f"Updated {branch} from {earlier_commit[:8]} to {commit[:8]}")
+        trim_checkout()
 
         # Setup runs as a new process, so it is the code just pulled and not the code that pulled it.
         setup = subprocess.run(
