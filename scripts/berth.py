@@ -99,6 +99,7 @@ PLACEHOLDER_PATTERN = re.compile(r"\{\{(\w+)\}\}")
 CLOCK_TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 HOST_RULE_PATTERN = re.compile(r"Host\(`([^`]+)`\)")
 PINNED_NODE_PATTERN = re.compile(r"^node\.hostname\s*==\s*(\S+)$")
+MANAGER_ROLE_PATTERN = re.compile(r"^node\.role\s*==\s*manager$")
 FAILED_UPDATE_STATES = {"paused", "rollback_started", "rollback_paused", "rollback_completed"}
 
 
@@ -827,6 +828,23 @@ def unescape_dollars(value: str) -> str:
     return value.replace("$$", "$")
 
 
+def read_data_node(service_config: dict) -> str | None:
+    """The one node a service's data can be on, or None when that cannot be told.
+
+    Pinned by hostname is the plain case. A service held to the managers of a swarm that has
+    one manager is on that manager just as surely, which is how Traefik is placed.
+    """
+    pinned_node = read_pinned_node(service_config)
+    if pinned_node:
+        return pinned_node
+    constraints = service_config.get("deploy", {}).get("placement", {}).get("constraints", [])
+    if any(MANAGER_ROLE_PATTERN.match(constraint.strip()) for constraint in constraints):
+        manager_names = read_docker("node", "ls", "--filter", "role=manager", "--format", "{{.Hostname}}").split()
+        if len(manager_names) == 1:
+            return manager_names[0]
+    return None
+
+
 def plan_service_backups(config: dict) -> list[ServiceBackup]:
     """One plan for every service that holds data, read from the labels in its stack file."""
     plans = []
@@ -857,7 +875,7 @@ def plan_service_backups(config: dict) -> list[ServiceBackup]:
         else:
             continue
 
-        node_name = read_pinned_node(service_config)
+        node_name = None if mode == "none" else read_data_node(service_config)
         if mode != "none" and node_name is None:
             raise BerthError(
                 f"service {service_name} holds data but is not pinned to a node, so its data could be anywhere. "

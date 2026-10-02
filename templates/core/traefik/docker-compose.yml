@@ -23,6 +23,10 @@ services:
     networks:
       - berth-proxy
     deploy:
+      labels:
+        # The certificates are one small file, so `berth backup` copies the
+        # volume while Traefik runs.
+        berth.backup: live
       placement:
         constraints:
           # Needs the swarm API and this folder, and both live on the manager.

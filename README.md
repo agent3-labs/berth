@@ -468,7 +468,8 @@ The `postgres`, `mongodb` and `zitadel` templates carry all three labels; copy
 from them.
 
 A service that holds data must be pinned to a node, or the backup refuses to
-guess where its data is.
+guess where its data is. A service held to the managers of a swarm with one
+manager counts as pinned to that manager.
 
 ### Restoring
 
