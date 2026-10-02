@@ -33,8 +33,8 @@ What it does, in order:
 6. Writes `core/` from `templates/core/` and `berth.env`.
 7. Puts the `berth` command in `~/.local/bin`, or in `/usr/local/bin` when
    run as root, whose PATH has no `~/.local/bin`.
-8. Starts Traefik, code-server and the hook server, restarting each only if
-   its config changed.
+8. Starts Traefik, code-server, the hook server and the daily backup timer,
+   restarting each only if its config changed.
 
 What it does not do: install Docker, set up the private network between your
 machines, or set up DNS. Those need root or belong to another system, so do
@@ -63,6 +63,8 @@ explains each value.
 | `BERTH_NODE_ADDRESS` | Address this machine uses in the swarm, and that code-server listens on |
 | `SWARM_LINK_MTU_BYTES` | MTU of the link between nodes: 1500 on a plain network, the tunnel's own MTU over a private network (1280 with Tailscale; with Hawser or WireGuard, the MTU you gave it) |
 | `TRAEFIK_ACME_EMAIL` | Set it for HTTPS with Let's Encrypt. Empty means plain HTTP only |
+| `BACKUP_TIME_UTC` | When the daily backup runs, as `HH:MM` in UTC. Default `03:00` |
+| `BACKUP_KEEP_DAYS`, `BACKUP_KEEP_WEEKS` | How many days and weeks of backups to keep. Default 7 and 4 |
 | `CODE_SERVER_DOMAIN` | Domain that opens code-server through Traefik |
 | `CODE_SERVER_ALLOWED_RANGES` | Address ranges allowed to use that domain |
 | `CODE_SERVER_PASSWORD` | Login password for code-server |
@@ -152,7 +154,8 @@ them.
 | `berth stop <project> <env> <app>` | Removes the app's stack and keeps its data |
 | `berth status` | Shows every target, its state, its node and its domains |
 | `berth logs <project> <env> <app>` | Follows the app's logs |
-| `berth backup <project> <env> <app>` | Archives the app's config and volumes |
+| `berth backup <project> <env> <app>` | Backs up the app's config and data. `--all` does every target |
+| `berth restore <project> <env> <app>` | Puts the app's data back from a backup |
 | `berth hook <project> <env> <app>` | Shows the URL and token that redeploy the app from outside |
 | `berth hook update` | Shows the URL and token that update Berth itself from outside |
 
@@ -425,12 +428,70 @@ the manager. An app on another node needs an image from a registry.
 
 ## Backups
 
-`berth backup` copies the target's whole folder, `.env` included, and a
-`tar.gz` of every volume into `backups/` on the manager, whichever node holds
-the volume. The app is scaled to zero while its volumes are copied, then
-started again, so a database is never archived mid-write. A service with a
-volume must be pinned to a node, or the backup refuses to guess where its data
-is.
+Every target is backed up once a day, to `backups/` on the manager, whichever
+node holds its data. `berth status` shows how long ago each target's last good
+backup was made.
+
+```sh
+berth backup shop prod api          # one target, now
+berth backup --all                  # every target; what the daily timer runs
+berth restore shop prod api         # put the latest backup's data back
+berth restore shop prod api --from 20261002-030000
+```
+
+A backup is a folder, `backups/projects/shop/prod/api/<time in UTC>/`, holding
+a copy of the target's own folder, `.env` included, and its data. A backup
+that fails leaves no folder behind, so a folder is always a whole backup.
+
+### What happens to a service's data
+
+A service says it in its stack file, under `deploy.labels`:
+
+| Label | What a backup does |
+|---|---|
+| `berth.backup.dump: <command>` | Runs the command where it can reach the service and keeps what it writes to standard output. For a database that can be dumped while it runs. The service's volumes are then left out: the dump is the backup |
+| `berth.backup: live` | Copies the service's volumes while it runs. For plain files, such as uploads |
+| `berth.backup: none` | Leaves the service's volumes out. For data that can be rebuilt |
+| no label | Stops the app, copies the volumes, starts it again. The safe choice for data Berth knows nothing about, and the only one that costs downtime |
+
+Two more labels go with a dump:
+
+| Label | What it is for |
+|---|---|
+| `berth.backup.check: <command>` | Proves the dump loads. It runs after every backup in a throwaway container from the service's image, with the dump at `$BERTH_DUMP_FILE` and no connection to the app. A backup whose dump fails its check is thrown away and reported as failed |
+| `berth.backup.restore: <command>` | Loads the dump at `$BERTH_DUMP_FILE` into the running service. `berth restore` runs it |
+
+Each command runs under `sh` with the service's own image, environment and
+networks, so it can use the service's passwords and reach it by name. Write a
+dollar sign as `$$` in a stack file, or it is filled in when the stack is read.
+The `postgres`, `mongodb` and `zitadel` templates carry all three labels; copy
+from them.
+
+A service that holds data must be pinned to a node, or the backup refuses to
+guess where its data is.
+
+### Restoring
+
+`berth restore` lists what it will overwrite and asks before it does.
+`--yes` skips the question; without a terminal it refuses unless given `--yes`.
+Volumes are put back with the app stopped. Dumps are loaded into the running
+app, so deploy the app first on a machine that has lost it. The config copy in
+the backup is not put back for you: copy what you need from the backup folder.
+
+### The schedule and what is kept
+
+`backups` is a core target, a timer. It runs `berth backup --all` at
+`BACKUP_TIME_UTC` every day, and catches up after a time the machine was off.
+`berth logs backups` shows what the last runs did, and `berth stop backups`
+turns the schedule off. A stopped app is skipped.
+
+After each backup the target's old ones are thinned. Kept: every backup from
+the latest `BACKUP_KEEP_DAYS` days that have one, and the newest backup of each
+of the latest `BACKUP_KEEP_WEEKS` weeks.
+
+The backups are on the manager's own disk. That protects against losing a
+node, a volume or a bad deploy. It does not protect against losing the
+manager, so copy `backups/` somewhere else if the manager also holds the data.
 
 ## Adding a node
 

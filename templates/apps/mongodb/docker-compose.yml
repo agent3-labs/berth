@@ -28,6 +28,22 @@ services:
       retries: 5
       start_period: 30s
     deploy:
+      labels:
+        # How `berth backup` copies this database while it runs, proves the copy
+        # loads, and how `berth restore` puts it back. See "Backups" in the README.
+        berth.backup.dump: >-
+          mongodump --quiet --host=mongodb --username="$$MONGO_INITDB_ROOT_USERNAME"
+          --password="$$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin
+          --archive --gzip
+        berth.backup.check: >-
+          mkdir -p /tmp/berth-check &&
+          mongod --fork --logpath /tmp/berth-check/log --dbpath /tmp/berth-check
+          --bind_ip 127.0.0.1 >/dev/null &&
+          mongorestore --quiet --archive="$$BERTH_DUMP_FILE" --gzip
+        berth.backup.restore: >-
+          mongorestore --quiet --host=mongodb --username="$$MONGO_INITDB_ROOT_USERNAME"
+          --password="$$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase=admin
+          --archive="$$BERTH_DUMP_FILE" --gzip --drop
       placement:
         constraints:
           # The data volume lives on this node, so the server must stay on it.

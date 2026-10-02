@@ -1,0 +1,13 @@
+# Written by setup from templates/core/backups. To change it, edit the
+# template or berth.env, then run ./setup.sh again.
+#
+# Backs up every target once and exits. backups.timer starts it; so does
+# `systemctl --user start backups`. `berth logs backups` shows what it did.
+
+[Unit]
+Description=Berth backup of every target
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 "{{BERTH_ROOT}}/scripts/berth.py" backup --all

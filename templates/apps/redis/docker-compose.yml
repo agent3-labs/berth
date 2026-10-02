@@ -21,6 +21,10 @@ services:
       retries: 5
       start_period: 10s
     deploy:
+      labels:
+        # Redis replaces its data file in one step, so `berth backup` can copy
+        # the volume while the server runs.
+        berth.backup: live
       placement:
         constraints:
           # The data volume lives on this node, so the server must stay on it.

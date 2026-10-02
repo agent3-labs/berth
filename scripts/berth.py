@@ -20,11 +20,12 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Worked out once, at start. `berth` on the PATH is a link to this file, and setup replaces that
@@ -57,6 +58,28 @@ TRAEFIK_STATIC_FILE = "traefik.yml"
 TRAEFIK_STATIC_VARIANTS = {"http": "traefik.http.yml", "https": "traefik.https.yml"}
 DEPLOY_TIMEOUT_SECONDS = 180
 BACKUP_PORT = 9000
+
+# How a service says, under deploy.labels in its stack file, what a backup does with its data.
+# "live" copies its volumes while it runs, "none" leaves them out. With no label the app is
+# stopped while its volumes are copied, which is the only safe choice for data Berth knows nothing about.
+BACKUP_MODE_LABEL = "berth.backup"
+BACKUP_MODES = ("live", "none")
+# A command that writes the service's data to standard output, for a database that can be
+# dumped while it runs. Its volumes are then left out: the dump is the backup.
+BACKUP_DUMP_LABEL = "berth.backup.dump"
+# A command that proves the dump at $BERTH_DUMP_FILE loads, by loading it somewhere scratch.
+BACKUP_CHECK_LABEL = "berth.backup.check"
+# A command that loads the dump at $BERTH_DUMP_FILE into the running service.
+BACKUP_RESTORE_LABEL = "berth.backup.restore"
+# Where a dump is mounted inside the containers that write, check and restore it.
+DUMP_MOUNT_DIR = "/berth-dump"
+# The folder inside a backup that holds its dumps.
+DUMPS_DIR = "dumps"
+# Written last into a backup's folder. A folder without it is a backup that did not finish.
+BACKUP_OK_FILE = "backup.ok"
+BACKUP_TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
+BACKUP_HELPER_TIMEOUT_SECONDS = 3600
+BACKUP_CHECK_TIMEOUT_SECONDS = 900
 # `berth update` records how it went here, for the hook that started it to report.
 UPDATE_STATUS_FILE = ROOT / ".update-status.json"
 # The systemd unit a hook-started update runs in. Its own unit, so the update can restart the hook server.
@@ -73,6 +96,7 @@ BACKUP_CONNECT_ATTEMPT_COUNT = 60
 
 NAME_PATTERN = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 PLACEHOLDER_PATTERN = re.compile(r"\{\{(\w+)\}\}")
+CLOCK_TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 HOST_RULE_PATTERN = re.compile(r"Host\(`([^`]+)`\)")
 PINNED_NODE_PATTERN = re.compile(r"^node\.hostname\s*==\s*(\S+)$")
 FAILED_UPDATE_STATES = {"paused", "rollback_started", "rollback_paused", "rollback_completed"}
@@ -138,6 +162,11 @@ def load_config() -> dict[str, str]:
         raise BerthError(f"{CONFIG_FILE.name} has no value for: {', '.join(empty_names)}")
     if bool(config["GITLAB_USERNAME"]) != bool(config["GITLAB_TOKEN"]):
         raise BerthError(f"{CONFIG_FILE.name} must set both GITLAB_USERNAME and GITLAB_TOKEN, or neither")
+    if not CLOCK_TIME_PATTERN.match(config["BACKUP_TIME_UTC"]):
+        raise BerthError(f"{CONFIG_FILE.name}: BACKUP_TIME_UTC must be a time such as 03:00")
+    for name in ("BACKUP_KEEP_DAYS", "BACKUP_KEEP_WEEKS"):
+        if not config[name].isdigit() or int(config[name]) < 1:
+            raise BerthError(f"{CONFIG_FILE.name}: {name} must be a whole number of at least 1")
     return config
 
 
@@ -183,12 +212,14 @@ def validate_name(name: str) -> None:
 def build_target(folder: Path) -> Target:
     parts = folder.relative_to(ROOT).parts
     if parts[0] == CORE_DIR.name:
-        unit_file = folder / f"{parts[1]}.service"
+        # A timer comes first: a folder holding <name>.timer runs <name>.service on a schedule,
+        # and it is the timer that is on or off.
+        unit_files = [folder / f"{parts[1]}.timer", folder / f"{parts[1]}.service"]
         return Target(
             label=parts[1],
             folder=folder,
             stack_name=f"berth-{parts[1]}",
-            unit_file=unit_file if unit_file.is_file() else None,
+            unit_file=next((unit_file for unit_file in unit_files if unit_file.is_file()), None),
         )
     # The folder is projects/<project>/<env>/<app>; the stack is named <project>-<app>-<env>.
     project, env, app = parts[1], parts[2], parts[3]
@@ -459,7 +490,16 @@ def wait_until_unit_running(target: Target, timeout_seconds: int) -> None:
     raise BerthError(f"{target.label} did not come up within {timeout_seconds}s:\n{recent_log}")
 
 
+def read_timed_service_file(target: Target) -> Path | None:
+    """The service a timer target runs, or None for a target that is itself a service."""
+    return target.unit_file.with_suffix(".service") if target.unit_file.suffix == ".timer" else None
+
+
 def deploy_unit(target: Target, timeout_seconds: int) -> None:
+    timed_service_file = read_timed_service_file(target)
+    if timed_service_file:
+        # systemd has to know the service a timer runs, without starting it at boot itself.
+        run_systemctl("link", "--force", str(timed_service_file))
     # Enabling by path links the unit from the tree into systemd and starts it at boot.
     run_systemctl("enable", str(target.unit_file))
     run_systemctl("daemon-reload")
@@ -487,18 +527,35 @@ def stop_unit(target: Target) -> None:
 
 
 def follow_unit_logs(target: Target, tail: int) -> None:
+    # A timer says little. What it runs is where the output is.
+    logged_unit_file = read_timed_service_file(target) or target.unit_file
     try:
         subprocess.run(
-            ["journalctl", "--user", "--unit", target.unit_file.name, "--follow", "--lines", str(tail)]
+            ["journalctl", "--user", "--unit", logged_unit_file.name, "--follow", "--lines", str(tail)]
         )
     except KeyboardInterrupt:
         pass
 
 
+def read_backups_dir(target: Target) -> Path:
+    return BACKUPS_DIR / target.folder.relative_to(ROOT)
+
+
+def list_finished_backups(target: Target) -> list[Path]:
+    """The target's backups that ran to the end, newest first."""
+    folders = [folder for folder in read_backups_dir(target).glob("*") if (folder / BACKUP_OK_FILE).is_file()]
+    return sorted(folders, key=lambda folder: folder.name, reverse=True)
+
+
+def read_backup_time(backup: Path) -> datetime:
+    return datetime.strptime(backup.name, BACKUP_TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
+
+
 def create_backup_folder(target: Target) -> Path:
     """A new timestamped folder holding a copy of every file in the target's folder."""
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    destination = BACKUPS_DIR / target.folder.relative_to(ROOT) / timestamp
+    # In UTC, like the schedule, so a folder's name says when it was made on any machine.
+    timestamp = datetime.now(timezone.utc).strftime(BACKUP_TIMESTAMP_FORMAT)
+    destination = read_backups_dir(target) / timestamp
     # A repository checkout is not config; Git already has it.
     shutil.copytree(target.folder, destination, ignore=shutil.ignore_patterns(REPO_DIR))
     destination.chmod(0o700)
@@ -675,9 +732,23 @@ def stop_target(target: Target) -> None:
     run_docker("stack", "rm", target.stack_name)
 
 
+def describe_age(moment: datetime) -> str:
+    seconds = int((datetime.now(timezone.utc) - moment).total_seconds())
+    if seconds < 3600:
+        return f"{max(seconds, 0) // 60}m ago"
+    if seconds < 2 * 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
+def describe_last_backup(target: Target) -> str:
+    finished = list_finished_backups(target)
+    return describe_age(read_backup_time(finished[0])) if finished else "never"
+
+
 def show_status() -> None:
     require_manager()
-    rows = [("TARGET", "STATE", "NODE", "DOMAINS")]
+    rows = [("TARGET", "STATE", "NODE", "BACKUP", "DOMAINS")]
     for target in list_targets():
         if target.unit_file:
             state = read_unit_state(target)
@@ -692,13 +763,13 @@ def show_status() -> None:
                 is_complete = len(running_tasks) >= desired_count
                 state = "running" if is_complete else f"degraded ({len(running_tasks)}/{desired_count})"
             node_names = ", ".join(sorted({task["Node"] for task in running_tasks})) or "-"
-        rows.append((target.label, state, node_names, ", ".join(read_domains(target)) or "-"))
+        rows.append((target.label, state, node_names, describe_last_backup(target), ", ".join(read_domains(target)) or "-"))
     if len(rows) == 1:
         print("No targets yet. Create one with: berth create <project> <env> <app> --image <image> --domain <domain>")
         return
-    widths = [max(len(row[column]) for row in rows) for column in range(3)]
-    for label, state, node_names, domains in rows:
-        print(f"{label:<{widths[0]}}  {state:<{widths[1]}}  {node_names:<{widths[2]}}  {domains}")
+    widths = [max(len(row[column]) for row in rows) for column in range(4)]
+    for label, state, node_names, last_backup, domains in rows:
+        print(f"{label:<{widths[0]}}  {state:<{widths[1]}}  {node_names:<{widths[2]}}  {last_backup:<{widths[3]}}  {domains}")
 
 
 def follow_logs(target: Target, tail: int) -> None:
@@ -729,22 +800,103 @@ def read_pinned_node(service_config: dict) -> str | None:
     return None
 
 
-def plan_volume_archives(config: dict) -> list[tuple[str, str]]:
-    """Every (volume name, node) pair to archive. A volume lives on the node its service is pinned to."""
-    archives = set()
+@dataclass(frozen=True)
+class ServiceBackup:
+    """What a backup does with one service of a stack."""
+
+    service_name: str
+    # "dump": run its dump command. "live": copy its volumes while it runs.
+    # "stopped": stop the app, then copy its volumes. "none": leave its data out.
+    mode: str
+    node_name: str | None
+    image: str
+    environment: dict[str, str]
+    network_names: tuple[str, ...]
+    volume_names: tuple[str, ...]
+    dump_command: str | None = None
+    check_command: str | None = None
+    restore_command: str | None = None
+
+    @property
+    def dump_file_name(self) -> str:
+        return f"{self.service_name}.dump"
+
+
+def unescape_dollars(value: str) -> str:
+    """`docker compose config` writes a literal dollar sign back as two."""
+    return value.replace("$$", "$")
+
+
+def plan_service_backups(config: dict) -> list[ServiceBackup]:
+    """One plan for every service that holds data, read from the labels in its stack file."""
+    plans = []
     for service_name, service_config in config["services"].items():
-        volume_keys = [mount["source"] for mount in service_config.get("volumes", []) if mount["type"] == "volume"]
-        if not volume_keys:
-            continue
-        node_name = read_pinned_node(service_config)
-        if node_name is None:
+        labels = {
+            name: unescape_dollars(str(value))
+            for name, value in (service_config.get("deploy", {}).get("labels") or {}).items()
+        }
+        volume_names = tuple(
+            config["volumes"][mount["source"]]["name"]
+            for mount in service_config.get("volumes", [])
+            if mount["type"] == "volume"
+        )
+        dump_command = labels.get(BACKUP_DUMP_LABEL)
+        mode_label = labels.get(BACKUP_MODE_LABEL)
+        if mode_label is not None and mode_label not in BACKUP_MODES:
             raise BerthError(
-                f"service {service_name} has volumes but is not pinned to a node, so its data could be anywhere. "
+                f"service {service_name}: {BACKUP_MODE_LABEL} must be one of {', '.join(BACKUP_MODES)}, not '{mode_label}'"
+            )
+        if dump_command and mode_label:
+            raise BerthError(f"service {service_name} sets both {BACKUP_DUMP_LABEL} and {BACKUP_MODE_LABEL}. Keep one")
+        if dump_command:
+            mode = "dump"
+        elif mode_label:
+            mode = mode_label
+        elif volume_names:
+            mode = "stopped"
+        else:
+            continue
+
+        node_name = read_pinned_node(service_config)
+        if mode != "none" and node_name is None:
+            raise BerthError(
+                f"service {service_name} holds data but is not pinned to a node, so its data could be anywhere. "
                 "Add a 'node.hostname == <node>' placement constraint"
             )
-        for volume_key in volume_keys:
-            archives.add((config["volumes"][volume_key]["name"], node_name))
-    return sorted(archives)
+        plans.append(
+            ServiceBackup(
+                service_name=service_name,
+                mode=mode,
+                node_name=node_name,
+                image=service_config["image"],
+                environment={
+                    name: unescape_dollars(value)
+                    for name, value in (service_config.get("environment") or {}).items()
+                    if value is not None
+                },
+                network_names=tuple(config["networks"][key]["name"] for key in service_config.get("networks") or {}),
+                volume_names=volume_names,
+                dump_command=dump_command,
+                check_command=labels.get(BACKUP_CHECK_LABEL),
+                restore_command=labels.get(BACKUP_RESTORE_LABEL),
+            )
+        )
+    return plans
+
+
+def plan_volume_archives(plans: list[ServiceBackup]) -> list[tuple[str, str]]:
+    """Every (volume name, node) pair to copy. A volume lives on the node its service is pinned to."""
+    return sorted({
+        (volume_name, plan.node_name)
+        for plan in plans
+        if plan.mode in ("live", "stopped")
+        for volume_name in plan.volume_names
+    })
+
+
+def read_dump_volume_name(target: Target, node_name: str) -> str:
+    """The volume on a node where the target's dumps are written. It keeps the latest dump of each service."""
+    return f"{target.stack_name}_berth-dump-{node_name}"
 
 
 def scale_services(replica_counts: dict[str, int]) -> None:
@@ -761,7 +913,64 @@ def wait_until_stopped(stack_name: str) -> None:
         time.sleep(POLL_INTERVAL_SECONDS)
 
 
-def archive_volume(volume_name: str, node_name: str, destination: Path, helper_name: str) -> None:
+def read_running_replica_counts(target: Target) -> dict[str, int]:
+    return {
+        service["Spec"]["Name"]: read_desired_replica_count(service)
+        for service in read_services(target.stack_name)
+        if read_desired_replica_count(service)
+    }
+
+
+def run_helper_service(
+    helper_name: str,
+    image: str,
+    shell_command: str,
+    node_name: str,
+    mounts: list[str],
+    network_names: tuple[str, ...] = (),
+    environment: dict[str, str] | None = None,
+) -> None:
+    """Run one shell command to its end in a container on a chosen node, and fail if it fails.
+
+    This is how Berth reaches a node it is not on: the manager cannot run a command on another
+    node, but it can ask the swarm to run a one-off service there.
+    """
+    environment = environment or {}
+    create_args = [
+        "service", "create", "--detach", "--quiet", "--name", helper_name, "--with-registry-auth",
+        "--restart-condition", "none", "--constraint", f"node.hostname=={node_name}",
+        "--entrypoint", "sh",
+    ]
+    for network_name in network_names:
+        create_args += ["--network", network_name]
+    for mount in mounts:
+        create_args += ["--mount", mount]
+    # Named without a value, so Docker takes each value from this process's environment and
+    # no password appears in a command line.
+    for name in environment:
+        create_args += ["--env", name]
+    read_docker(*create_args, image, "-c", shell_command, env=os.environ | environment)
+    try:
+        deadline = time.monotonic() + BACKUP_HELPER_TIMEOUT_SECONDS
+        while True:
+            tasks = read_json_lines(read_docker("service", "ps", helper_name, "--no-trunc", "--format", "json"))
+            state = tasks[0]["CurrentState"] if tasks else ""
+            if state.startswith("Complete"):
+                return
+            if state.startswith(("Failed", "Rejected", "Shutdown")):
+                log = subprocess.run(
+                    ["docker", "service", "logs", "--raw", "--tail", "20", helper_name], capture_output=True, text=True
+                )
+                detail = (log.stdout + log.stderr).strip() or tasks[0].get("Error", "") or state
+                raise BerthError(f"a step on node {node_name} failed:\n{detail}")
+            if time.monotonic() > deadline:
+                raise BerthError(f"a step on node {node_name} did not finish within {BACKUP_HELPER_TIMEOUT_SECONDS}s")
+            time.sleep(POLL_INTERVAL_SECONDS)
+    finally:
+        subprocess.run(["docker", "service", "rm", helper_name], capture_output=True)
+
+
+def archive_volume(volume_name: str, node_name: str, destination: Path, helper_name: str) -> Path:
     """Copy a volume from whichever node holds it to this machine, over the proxy network.
 
     A helper service on that node serves the archive once over HTTP; a container here fetches it.
@@ -794,38 +1003,260 @@ def archive_volume(volume_name: str, node_name: str, destination: Path, helper_n
             raise BerthError(f"could not archive volume {volume_name} from node {node_name}")
     finally:
         subprocess.run(["docker", "service", "rm", helper_name], capture_output=True)
+    return destination / archive_name
 
 
-def backup_target(target: Target) -> None:
-    if target.unit_file:
-        destination = create_backup_folder(target)
-        print(f"Backed up config to {destination.relative_to(ROOT)}")
-        return
-    require_manager()
-    ensure_target_networks(target)
-    archives = plan_volume_archives(read_stack_config(target))
-    destination = create_backup_folder(target)
+def send_to_volume(source: Path, volume_name: str, node_name: str, helper_name: str, empties_volume: bool) -> None:
+    """The other direction: put an archive, or a folder, from this machine into a volume on a node.
 
-    # Volumes are copied while the app is scaled to zero, so a database is never caught mid-write.
-    replica_counts = {
-        service["Spec"]["Name"]: read_desired_replica_count(service)
-        for service in read_services(target.stack_name)
-        if read_desired_replica_count(service)
-    }
-    if archives and replica_counts:
-        scale_services({service_name: 0 for service_name in replica_counts})
+    A container here serves it once over HTTP; a helper service on the node unpacks it.
+    """
+    if source.is_dir():
+        mounted_path, serve_step = source, "tar -cz -C /backup ."
+    else:
+        mounted_path, serve_step = source.parent, f"cat /backup/{source.name}"
+    serve_command = f"{{ printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'; {serve_step}; }} | nc -l -p {BACKUP_PORT}"
+    empty_step = "find /target -mindepth 1 -delete; " if empties_volume else ""
+    unpack_command = (
+        f"set -e; attempt=0; "
+        f"until wget -q -O /tmp/archive.tar.gz http://{helper_name}-source:{BACKUP_PORT}/; do "
+        f"attempt=$((attempt + 1)); [ $attempt -lt {BACKUP_CONNECT_ATTEMPT_COUNT} ] || exit 1; sleep 1; done; "
+        f"gzip -t /tmp/archive.tar.gz; {empty_step}tar -xz -C /target -f /tmp/archive.tar.gz"
+    )
+    read_docker(
+        "run", "--detach", "--rm", "--name", f"{helper_name}-source", "--network", PROXY_NETWORK,
+        "--volume", f"{mounted_path}:/backup:ro", HELPER_IMAGE, "sh", "-c", serve_command,
+    )
     try:
-        if archives and replica_counts:
-            wait_until_stopped(target.stack_name)
-        for index, (volume_name, node_name) in enumerate(archives):
-            print(f"Archiving volume {volume_name} from node {node_name}...")
-            archive_volume(volume_name, node_name, destination, f"berth-backup-{destination.name}-{index}")
+        run_helper_service(
+            helper_name, HELPER_IMAGE, unpack_command, node_name,
+            mounts=[f"type=volume,source={volume_name},target=/target"], network_names=(PROXY_NETWORK,),
+        )
     finally:
-        if archives and replica_counts:
-            scale_services(replica_counts)
+        subprocess.run(["docker", "rm", "--force", f"{helper_name}-source"], capture_output=True)
 
-    volume_summary = f"{len(archives)} volume(s)" if archives else "no volumes"
-    print(f"Backed up config and {volume_summary} to {destination.relative_to(ROOT)}")
+
+def dump_service(target: Target, plan: ServiceBackup, helper_name: str) -> None:
+    """Have a database write a dump of itself into the dump volume on its node, while it runs."""
+    dump_path = f"{DUMP_MOUNT_DIR}/{plan.dump_file_name}"
+    # Written under another name first, so a dump that fails halfway never passes for a whole one.
+    shell_command = f"set -e; rm -f {dump_path}; {{ {plan.dump_command}; }} > {dump_path}.partial; mv {dump_path}.partial {dump_path}"
+    run_helper_service(
+        helper_name, plan.image, shell_command, plan.node_name,
+        mounts=[f"type=volume,source={read_dump_volume_name(target, plan.node_name)},target={DUMP_MOUNT_DIR}"],
+        network_names=plan.network_names, environment=plan.environment,
+    )
+
+
+def check_dump(plan: ServiceBackup, dumps_dir: Path) -> None:
+    """Prove a dump loads, in a throwaway container on this machine with no network of the app's."""
+    container_name = f"berth-check-{secrets.token_hex(4)}"
+    command = [
+        "docker", "run", "--rm", "--name", container_name, "--entrypoint", "sh",
+        "--volume", f"{dumps_dir}:{DUMP_MOUNT_DIR}:ro",
+    ]
+    environment = plan.environment | {"BERTH_DUMP_FILE": f"{DUMP_MOUNT_DIR}/{plan.dump_file_name}"}
+    for name in environment:
+        command += ["--env", name]
+    try:
+        checked = subprocess.run(
+            [*command, plan.image, "-c", plan.check_command],
+            env=os.environ | environment, capture_output=True, text=True, timeout=BACKUP_CHECK_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise BerthError(
+            f"checking the dump of {plan.service_name} did not finish within {BACKUP_CHECK_TIMEOUT_SECONDS}s"
+        ) from None
+    finally:
+        # Stopping the docker command does not stop the container it started.
+        subprocess.run(["docker", "rm", "--force", container_name], capture_output=True)
+    if checked.returncode != 0:
+        detail = "\n".join((checked.stdout + checked.stderr).strip().splitlines()[-20:])
+        raise BerthError(f"the dump of {plan.service_name} did not load when checked:\n{detail}")
+
+
+def prune_backups(target: Target, keep_days: int, keep_weeks: int) -> list[Path]:
+    """Delete backups past their keep. Returns the folders that were deleted.
+
+    Kept: every backup from the latest `keep_days` days that have one, and the newest backup of
+    each of the latest `keep_weeks` weeks that have one. Folders that never finished go too.
+    """
+    finished = list_finished_backups(target)
+    kept_days = sorted({read_backup_time(backup).date() for backup in finished}, reverse=True)[:keep_days]
+    kept = {backup for backup in finished if read_backup_time(backup).date() in kept_days}
+    newest_of_week: dict[tuple[int, int], Path] = {}
+    for backup in finished:
+        week = read_backup_time(backup).isocalendar()[:2]
+        newest_of_week.setdefault(week, backup)
+    kept |= {newest_of_week[week] for week in sorted(newest_of_week, reverse=True)[:keep_weeks]}
+
+    deleted = []
+    for folder in sorted(read_backups_dir(target).glob("*")):
+        if folder.is_dir() and folder not in kept:
+            shutil.rmtree(folder)
+            deleted.append(folder)
+    return deleted
+
+
+def backup_target(target: Target) -> Path:
+    config = load_config()
+    destination = create_backup_folder(target)
+    try:
+        summary = {"volumes": [], "dumps": [], "checked": []}
+        if not target.unit_file:
+            require_manager()
+            ensure_target_networks(target)
+            plans = plan_service_backups(read_stack_config(target))
+            archives = plan_volume_archives(plans)
+            dumps = [plan for plan in plans if plan.mode == "dump"]
+            replica_counts = read_running_replica_counts(target)
+            if dumps and not replica_counts:
+                raise BerthError(f"{target.label} is stopped, and its data is dumped from the running app. Deploy it first")
+
+            for index, plan in enumerate(dumps):
+                print(f"Dumping {plan.service_name} on node {plan.node_name}...")
+                dump_service(target, plan, f"berth-dump-{destination.name}-{index}")
+            dumps_dir = destination / DUMPS_DIR
+            for index, node_name in enumerate(sorted({plan.node_name for plan in dumps})):
+                dumps_dir.mkdir(exist_ok=True)
+                archive = archive_volume(
+                    read_dump_volume_name(target, node_name), node_name, destination, f"berth-fetch-{destination.name}-{index}"
+                )
+                with tarfile.open(archive) as opened:
+                    opened.extractall(dumps_dir, filter="data")
+                archive.unlink()
+            for plan in dumps:
+                if not (dumps_dir / plan.dump_file_name).is_file():
+                    raise BerthError(f"the dump of {plan.service_name} did not arrive")
+                summary["dumps"].append(plan.dump_file_name)
+                if plan.check_command:
+                    print(f"Checking that the dump of {plan.service_name} loads...")
+                    check_dump(plan, dumps_dir)
+                    summary["checked"].append(plan.dump_file_name)
+
+            # Only data that nothing vouches for is copied with the app stopped.
+            stops_app = bool(replica_counts) and any(plan.mode == "stopped" and plan.volume_names for plan in plans)
+            if stops_app:
+                scale_services({service_name: 0 for service_name in replica_counts})
+            try:
+                if stops_app:
+                    wait_until_stopped(target.stack_name)
+                for index, (volume_name, node_name) in enumerate(archives):
+                    print(f"Archiving volume {volume_name} from node {node_name}...")
+                    archive_volume(volume_name, node_name, destination, f"berth-backup-{destination.name}-{index}")
+                    summary["volumes"].append(volume_name)
+            finally:
+                if stops_app:
+                    scale_services(replica_counts)
+
+        summary["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        (destination / BACKUP_OK_FILE).write_text(json.dumps(summary, indent=2) + "\n")
+    except BaseException:
+        # Half a backup is worse than none: it would be taken for the latest one.
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
+
+    deleted = prune_backups(target, int(config["BACKUP_KEEP_DAYS"]), int(config["BACKUP_KEEP_WEEKS"]))
+    parts = ["config"]
+    if summary["dumps"]:
+        checked_note = ", all checked" if len(summary["checked"]) == len(summary["dumps"]) else f", {len(summary['checked'])} checked"
+        parts.append(f"{len(summary['dumps'])} dump(s){checked_note}")
+    if summary["volumes"]:
+        parts.append(f"{len(summary['volumes'])} volume(s)")
+    pruned_note = f" Deleted {len(deleted)} old backup(s)." if deleted else ""
+    print(f"Backed up {target.label}: {', '.join(parts)}, in {destination.relative_to(ROOT)}.{pruned_note}")
+    return destination
+
+
+def backup_all_targets() -> None:
+    """Back up every target, carrying on past one that fails, and fail at the end if any did."""
+    failures = []
+    for target in list_targets():
+        if not target.unit_file and not read_services(target.stack_name):
+            print(f"Skipped {target.label}: it is stopped")
+            continue
+        try:
+            backup_target(target)
+        except BerthError as error:
+            print(f"FAILED {target.label}: {error}", file=sys.stderr)
+            failures.append(target.label)
+    if failures:
+        raise BerthError(f"{len(failures)} backup(s) failed: {', '.join(failures)}")
+
+
+def find_backup(target: Target, timestamp: str | None) -> Path:
+    finished = list_finished_backups(target)
+    if not finished:
+        raise BerthError(f"{target.label} has no finished backup. Make one with: berth backup {target.label}")
+    if timestamp is None:
+        return finished[0]
+    for backup in finished:
+        if backup.name == timestamp:
+            return backup
+    raise BerthError(f"{target.label} has no backup {timestamp}. It has: {', '.join(backup.name for backup in finished)}")
+
+
+def restore_target(target: Target, timestamp: str | None, is_confirmed: bool) -> None:
+    """Put a backup's data back: its volumes, and its dumps into the running databases."""
+    if target.unit_file:
+        raise BerthError(f"{target.label} holds no data. Its config is in {read_backups_dir(target).relative_to(ROOT)}")
+    require_manager()
+    backup = find_backup(target, timestamp)
+    plans = plan_service_backups(read_stack_config(target))
+    archives = [(name, node) for name, node in plan_volume_archives(plans) if (backup / f"{name}.tar.gz").is_file()]
+    dumps = [plan for plan in plans if plan.mode == "dump" and (backup / DUMPS_DIR / plan.dump_file_name).is_file()]
+    for plan in dumps:
+        if not plan.restore_command:
+            raise BerthError(f"service {plan.service_name} has a dump but no {BACKUP_RESTORE_LABEL} label saying how to load it")
+    if not archives and not dumps:
+        raise BerthError(f"backup {backup.name} of {target.label} holds no data")
+
+    print(f"Restoring {target.label} from the backup of {read_backup_time(backup):%Y-%m-%d %H:%M} UTC ({backup.name}):")
+    for volume_name, node_name in archives:
+        print(f"  volume {volume_name} on node {node_name}: its contents are replaced")
+    for plan in dumps:
+        print(f"  database of {plan.service_name} on node {plan.node_name}: loaded from its dump")
+    if not is_confirmed:
+        if not sys.stdin.isatty():
+            raise BerthError("this overwrites data. Run it again with --yes to go ahead")
+        if input("This overwrites the data listed above. Type yes to go ahead: ").strip() != "yes":
+            raise BerthError("nothing was changed")
+
+    replica_counts = read_running_replica_counts(target)
+    if archives:
+        if replica_counts:
+            scale_services({service_name: 0 for service_name in replica_counts})
+        try:
+            if replica_counts:
+                wait_until_stopped(target.stack_name)
+            for index, (volume_name, node_name) in enumerate(archives):
+                print(f"Restoring volume {volume_name} on node {node_name}...")
+                send_to_volume(
+                    backup / f"{volume_name}.tar.gz", volume_name, node_name,
+                    f"berth-restore-{backup.name}-{index}", empties_volume=True,
+                )
+        finally:
+            if replica_counts:
+                scale_services(replica_counts)
+    if dumps:
+        if not replica_counts:
+            raise BerthError(f"{target.label} is stopped, and a dump is loaded into the running app. Deploy it, then restore again")
+        if archives:
+            wait_until_converged(target, read_update_starts(target.stack_name), DEPLOY_TIMEOUT_SECONDS)
+        for index, node_name in enumerate(sorted({plan.node_name for plan in dumps})):
+            send_to_volume(
+                backup / DUMPS_DIR, read_dump_volume_name(target, node_name), node_name,
+                f"berth-send-{backup.name}-{index}", empties_volume=False,
+            )
+        for index, plan in enumerate(dumps):
+            print(f"Loading the dump of {plan.service_name} on node {plan.node_name}...")
+            run_helper_service(
+                f"berth-load-{backup.name}-{index}", plan.image, plan.restore_command, plan.node_name,
+                mounts=[f"type=volume,source={read_dump_volume_name(target, plan.node_name)},target={DUMP_MOUNT_DIR}"],
+                network_names=plan.network_names,
+                environment=plan.environment | {"BERTH_DUMP_FILE": f"{DUMP_MOUNT_DIR}/{plan.dump_file_name}"},
+            )
+    print(f"Restored {target.label} from {backup.relative_to(ROOT)}")
 
 
 def require_docker() -> None:
@@ -1253,8 +1684,14 @@ def build_parser() -> argparse.ArgumentParser:
     logs.add_argument("target", nargs="+", help=target_help)
     logs.add_argument("--tail", type=int, default=100, help="lines of history to show first (default: 100)")
 
-    backup = commands.add_parser("backup", help="archive the target's config and volumes")
-    backup.add_argument("target", nargs="+", help=target_help)
+    backup = commands.add_parser("backup", help="back up the target's config and data, or every target with --all")
+    backup.add_argument("target", nargs="*", help=target_help)
+    backup.add_argument("--all", action="store_true", help="back up every target; this is what the daily timer runs")
+
+    restore = commands.add_parser("restore", help="put a target's data back from a backup, replacing what is there")
+    restore.add_argument("target", nargs="+", help=target_help)
+    restore.add_argument("--from", dest="timestamp", help="the backup to restore, by its folder name (default: the latest)")
+    restore.add_argument("--yes", action="store_true", help="go ahead without asking")
 
     hook = commands.add_parser("hook", help="show the URL and token of a hook: an app's, or the one that updates Berth")
     hook.add_argument("names", nargs="+", metavar="name", help="'<project> <env> <app>', or 'update'")
@@ -1265,6 +1702,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    # Line by line, so Berth's own lines and Docker's appear in the order they happened even in a journal.
+    sys.stdout.reconfigure(line_buffering=True)
     args = build_parser().parse_args()
     try:
         if args.command == "setup":
@@ -1289,7 +1728,14 @@ def main() -> int:
         elif args.command == "logs":
             follow_logs(resolve_target(args.target), args.tail)
         elif args.command == "backup":
-            backup_target(resolve_target(args.target))
+            if args.all == bool(args.target):
+                raise BerthError("give a target to back up, or --all for every target")
+            if args.all:
+                backup_all_targets()
+            else:
+                backup_target(resolve_target(args.target))
+        elif args.command == "restore":
+            restore_target(resolve_target(args.target), args.timestamp, args.yes)
         elif args.command == "hook":
             show_hook(args.names)
         elif args.command == "serve-hooks":

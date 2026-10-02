@@ -1,0 +1,16 @@
+# Written by setup from templates/core/backups. To change it, edit the
+# template or berth.env, then run ./setup.sh again.
+#
+# Runs backups.service once a day. `berth status` lists this as `backups`, and
+# `berth stop backups` turns the schedule off.
+
+[Unit]
+Description=Berth daily backups
+
+[Timer]
+OnCalendar=*-*-* {{BACKUP_TIME_UTC}}:00 UTC
+# A machine that was off at that time catches up when it comes back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
