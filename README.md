@@ -35,6 +35,14 @@ What it does, in order:
 What it does not do: install Docker, install a VPN such as Tailscale, or set
 up DNS. Those need root or belong to another system, so do them first.
 
+Two helpers cover the first two:
+
+- `sudo scripts/install-docker.sh` installs Docker Engine with the Compose
+  plugin and starts it at every boot.
+- `sudo scripts/install-tailscale.sh` installs Tailscale, starts it at every
+  boot, connects the machine to your tailnet, and prints the address to put in
+  `berth.env`.
+
 If the machine already manages a swarm on a different address, setup stops and
 says so. Docker cannot change a swarm's address in place.
 
