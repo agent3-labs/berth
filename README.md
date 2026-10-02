@@ -30,7 +30,8 @@ What it does, in order:
 4. Installs the code-server release named in `berth.env` into `~/.local`.
 5. Lets your services start at boot (`loginctl enable-linger`).
 6. Writes `core/` from `templates/core/` and `berth.env`.
-7. Puts the `berth` command in `~/.local/bin`.
+7. Puts the `berth` command in `~/.local/bin`, or in `/usr/local/bin` when
+   run as root, whose PATH has no `~/.local/bin`.
 8. Starts Traefik, code-server and the hook server, restarting each only if
    its config changed.
 

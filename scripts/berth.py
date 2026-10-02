@@ -924,7 +924,9 @@ def render_core(config: dict[str, str]) -> set[str]:
 
 def link_command() -> None:
     """Put `berth` on this user's PATH."""
-    command_link = Path.home() / ".local" / "bin" / "berth"
+    # root's PATH has no ~/.local/bin, and /usr/local/bin is root's own to write to.
+    link_dir = Path("/usr/local/bin") if os.geteuid() == 0 else Path.home() / ".local" / "bin"
+    command_link = link_dir / "berth"
     command_link.parent.mkdir(parents=True, exist_ok=True)
     if command_link.is_symlink() or not command_link.exists():
         command_link.unlink(missing_ok=True)
