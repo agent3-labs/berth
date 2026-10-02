@@ -36,10 +36,13 @@ What it does, in order:
 8. Starts Traefik, code-server and the hook server, restarting each only if
    its config changed.
 
-What it does not do: install Docker, install a VPN such as Tailscale, or set
-up DNS. Those need root or belong to another system, so do them first.
+What it does not do: install Docker, set up the private network between your
+machines, or set up DNS. Those need root or belong to another system, so do
+them first.
 
-Two helpers cover the first two:
+Any private network works, as long as every node has an address the others can
+reach: Hawser, Tailscale, plain WireGuard, or a provider's private network.
+Two helpers cover Docker and, if it is what you use, Tailscale:
 
 - `sudo scripts/install-docker.sh` installs Docker Engine with the Compose
   plugin and starts it at every boot.
@@ -58,7 +61,7 @@ explains each value.
 | Name | What it sets |
 |---|---|
 | `BERTH_NODE_ADDRESS` | Address this machine uses in the swarm, and that code-server listens on |
-| `SWARM_LINK_MTU_BYTES` | MTU of the link between nodes: 1280 over Tailscale, 1500 on a plain network |
+| `SWARM_LINK_MTU_BYTES` | MTU of the link between nodes: 1500 on a plain network, the tunnel's own MTU over a private network (1280 with Tailscale; with Hawser or WireGuard, the MTU you gave it) |
 | `TRAEFIK_ACME_EMAIL` | Set it for HTTPS with Let's Encrypt. Empty means plain HTTP only |
 | `CODE_SERVER_DOMAIN` | Domain that opens code-server through Traefik |
 | `CODE_SERVER_ALLOWED_RANGES` | Address ranges allowed to use that domain |
@@ -77,8 +80,8 @@ registry with it, and `berth deploy` uses it to pull app repositories. It is
 given to Git for `GITLAB_HOST` only, and is never written into a repository.
 
 With HTTPS, Let's Encrypt checks each domain over port 80, so every domain must
-resolve to the machine's public address. A domain that resolves to a private or
-Tailscale address cannot get a certificate this way.
+resolve to the machine's public address. A domain that resolves to an address
+inside a private network cannot get a certificate this way.
 
 ## Layout
 

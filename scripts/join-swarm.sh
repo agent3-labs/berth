@@ -5,7 +5,7 @@
 #
 #   <manager ssh target>      how you ssh to the manager, for example root@203.0.113.10
 #   <this machine's address>  the address other nodes reach this machine on, for
-#                             example its Tailscale address (`tailscale ip -4`)
+#                             example its address in your private network
 set -eu
 
 if [ $# -ne 2 ]; then
