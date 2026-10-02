@@ -131,6 +131,21 @@ def load_config() -> dict[str, str]:
     return config
 
 
+class TemplateValues(dict):
+    """Values for a template, plus a fresh secret for every placeholder that asks for one.
+
+    {{password}} and {{password_<anything>}} each get their own random password, and
+    {{hex32}} and {{hex32_<anything>}} each get 32 random hex characters.
+    """
+
+    def get(self, name, default=None):
+        if name not in self and (name == "password" or name.startswith("password_")):
+            self[name] = secrets.token_urlsafe(24)
+        if name not in self and (name == "hex32" or name.startswith("hex32_")):
+            self[name] = secrets.token_hex(16)
+        return super().get(name, default)
+
+
 def render_template(template_dir: Path, values: dict[str, str | None]) -> tuple[dict[Path, str], set[str]]:
     """Every file under the template with its {{placeholders}} filled, and the names that had no value."""
     missing: set[str] = set()
@@ -217,6 +232,8 @@ def build_stack_env(target: Target) -> dict[str, str]:
             "BERTH_APP": app,
             "BERTH_STACK": target.stack_name,
             "BERTH_NETWORK": target.network_name,
+            # For overlay networks a stack file defines itself.
+            "BERTH_LINK_MTU_BYTES": load_config()["SWARM_LINK_MTU_BYTES"],
         }
     return stack_env
 
@@ -378,9 +395,16 @@ def read_domains(target: Target) -> list[str]:
     rules_file = ROUTES_DIR / f"{target.label}.yml" if target.unit_file else find_stack_file(target)
     if not rules_file.is_file():
         return []
-    # A stack file may name its domain as ${NAME}, filled from the app's .env.
+    # A stack file may name its domain as ${NAME}, ${NAME:-default} or ${NAME:?message}, filled from the app's .env.
     values = build_stack_env(target)
-    rules_text = re.sub(r"\$\{(\w+)\}", lambda match: values.get(match.group(1), match.group(0)), rules_file.read_text())
+
+    def fill_variable(match: re.Match) -> str:
+        name, operator, fallback = match.groups()
+        if values.get(name):
+            return values[name]
+        return fallback if operator in (":-", "-") else match.group(0)
+
+    rules_text = re.sub(r"\$\{(\w+)(?:(:?[-?])([^}]*))?\}", fill_variable, rules_file.read_text())
     return sorted(set(HOST_RULE_PATTERN.findall(rules_text)))
 
 
@@ -500,12 +524,9 @@ def create_app(project: str, env: str, app: str, template: str, values: dict[str
     # Render everything before writing, so a missing value leaves no half-made folder.
     rendered, missing = render_template(
         template_dir,
-        {
-            **values, "project": project, "env": env, "app": app, "stack": stack_name,
-            "network": new_target.network_name,
-            # A fresh random secret for templates that need one, such as a database password.
-            "password": secrets.token_urlsafe(24),
-        },
+        TemplateValues(
+            **values, project=project, env=env, app=app, stack=stack_name, network=new_target.network_name
+        ),
     )
     if missing:
         flags = ", ".join(f"--{name.replace('_', '-')}" for name in sorted(missing))

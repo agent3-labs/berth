@@ -192,6 +192,8 @@ for swarm. In it you can use:
   to the stack file, so `env_file: .env` works.
 - `${BERTH_PROJECT}`, `${BERTH_ENV}`, `${BERTH_APP}`, `${BERTH_STACK}` and
   `${BERTH_NETWORK}`, which Berth sets for every app.
+- `${BERTH_LINK_MTU_BYTES}`, for an overlay network the stack file defines
+  itself: set it as that network's `com.docker.network.driver.mtu`.
 
 A stack file for a web app, with its domain and node in `.env` as `DOMAIN` and
 `NODE`:
@@ -241,6 +243,7 @@ berth deploy shop dev mongodb
 | `postgres` | PostgreSQL 17 | `postgres:5432` |
 | `redis` | Redis 7 with a password, data kept on disk | `redis:6379` |
 | `kafka` | Kafka 4, one broker in KRaft mode, no login | `kafka:9092` |
+| `zitadel` | ZITADEL 4 with its own PostgreSQL, behind Traefik | `https://<its domain>` |
 | `web` | A web app from an image, with a domain | its domain |
 
 Every template is written for swarm: it is pinned to a node, because its data
@@ -251,7 +254,16 @@ freshly generated password in the app's `.env` where the service needs one.
 The `web` template takes `--image`, `--domain` and `--port`. Every template
 takes `--node`, and is pinned to the manager without it.
 
-A template is a folder under `templates/apps/`. Add your own there.
+The `zitadel` template takes `--domain`, and that domain is permanent: ZITADEL
+writes it into its database on first boot. Point the domain at the machine
+first, fill in `ZITADEL_ADMIN_EMAIL` in the app's `.env`, then deploy. It needs
+Traefik to serve HTTPS. Keep a copy of `ZITADEL_MASTERKEY` from the `.env`:
+a database backup cannot be read without it.
+
+A template is a folder under `templates/apps/`. Add your own there. In a
+template, `{{password}}` and `{{password_<name>}}` are each replaced by a fresh
+random password, and `{{hex32}}` and `{{hex32_<name>}}` by 32 random hex
+characters.
 
 ### The project network
 

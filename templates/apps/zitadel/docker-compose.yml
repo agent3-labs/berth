@@ -1,0 +1,107 @@
+# ZITADEL for {{project}} ({{env}}) at https://{{domain}}, with its own PostgreSQL.
+#
+# THE DOMAIN IS PERMANENT. ZITADEL writes it into its database on first boot and
+# builds the issuer and every login name from it. Make sure {{domain}} resolves
+# to the machine that runs Traefik before the first deploy. To change it later
+# you must remove the database volume and start again.
+#
+# This expects Traefik to serve HTTPS (TRAEFIK_ACME_EMAIL set in berth.env):
+# ZITADEL is told that users reach it over https on port 443.
+#
+# Swarm has no `depends_on`. ZITADEL is restarted until the database answers.
+
+services:
+  zitadel:
+    image: ghcr.io/zitadel/zitadel:v4.16.0
+    # --tlsMode external: Traefik terminates TLS and ZITADEL advertises https.
+    # This flag OVERRIDES ZITADEL_EXTERNALSECURE.
+    command: start-from-init --masterkey "${ZITADEL_MASTERKEY:?ZITADEL_MASTERKEY must be set}" --tlsMode external
+    environment:
+      ZITADEL_DATABASE_POSTGRES_HOST: db
+      ZITADEL_DATABASE_POSTGRES_PORT: "5432"
+      ZITADEL_DATABASE_POSTGRES_DATABASE: zitadel
+      ZITADEL_DATABASE_POSTGRES_USER_USERNAME: zitadel
+      ZITADEL_DATABASE_POSTGRES_USER_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      ZITADEL_DATABASE_POSTGRES_USER_SSL_MODE: disable
+      ZITADEL_DATABASE_POSTGRES_ADMIN_USERNAME: postgres
+      ZITADEL_DATABASE_POSTGRES_ADMIN_PASSWORD: ${POSTGRES_PASSWORD}
+      ZITADEL_DATABASE_POSTGRES_ADMIN_SSL_MODE: disable
+
+      # PERMANENT after first boot. See the note at the top.
+      ZITADEL_EXTERNALDOMAIN: {{domain}}
+      ZITADEL_EXTERNALPORT: "443"
+      ZITADEL_EXTERNALSECURE: "true"
+      # For the health check only. `zitadel ready` does not take --tlsMode, and
+      # without this it calls the server over TLS, fails, and swarm kills a
+      # server that is working. It agrees with --tlsMode external, which
+      # already turns ZITADEL's own TLS off.
+      ZITADEL_TLS_ENABLED: "false"
+
+      # The first admin, created on first boot only. Change its password at
+      # first login.
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME: ${ZITADEL_ADMIN_USERNAME:?ZITADEL_ADMIN_USERNAME must be set}
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD: ${ZITADEL_ADMIN_PASSWORD:?ZITADEL_ADMIN_PASSWORD must be set}
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_EMAIL_ADDRESS: ${ZITADEL_ADMIN_EMAIL:?ZITADEL_ADMIN_EMAIL must be set}
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_FIRSTNAME: ${ZITADEL_ADMIN_FIRSTNAME:?ZITADEL_ADMIN_FIRSTNAME must be set}
+      ZITADEL_FIRSTINSTANCE_ORG_HUMAN_LASTNAME: ${ZITADEL_ADMIN_LASTNAME:?ZITADEL_ADMIN_LASTNAME must be set}
+
+      # Built-in login UI, no separate login service required.
+      ZITADEL_DEFAULTINSTANCE_FEATURES_LOGINV2_REQUIRED: "false"
+    healthcheck:
+      test: ["CMD", "/app/zitadel", "ready"]
+      interval: 10s
+      timeout: 30s
+      retries: 12
+      start_period: 30s
+    networks:
+      - default
+      - berth-proxy
+    deploy:
+      placement:
+        constraints:
+          - node.hostname == {{node}}
+      labels:
+        traefik.enable: "true"
+        # Route through the swarm's own load balancer, which follows tasks as they move.
+        traefik.swarm.lbswarm: "true"
+        traefik.http.routers.{{stack}}.rule: Host(`{{domain}}`)
+        traefik.http.services.{{stack}}.loadbalancer.server.port: "8080"
+        # ZITADEL speaks HTTP/2 without TLS behind the proxy. The console works
+        # without this, but the Terraform provider and the SDKs need it.
+        traefik.http.services.{{stack}}.loadbalancer.server.scheme: h2c
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      PGUSER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: zitadel
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      # One shell string, so the database and user are really checked.
+      test: ["CMD-SHELL", "pg_isready -d zitadel -U postgres"]
+      interval: 10s
+      timeout: 30s
+      retries: 5
+      start_period: 20s
+    # Time to finish writes and shut down cleanly.
+    stop_grace_period: 1m
+    networks:
+      - default
+    deploy:
+      placement:
+        constraints:
+          # The data volume lives on this node, so the database must stay on it.
+          - node.hostname == {{node}}
+
+networks:
+  # Private to this stack: ZITADEL and its database.
+  default:
+    driver_opts:
+      com.docker.network.driver.mtu: ${BERTH_LINK_MTU_BYTES}
+  berth-proxy:
+    external: true
+
+volumes:
+  data:
