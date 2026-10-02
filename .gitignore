@@ -7,5 +7,6 @@
 /core/
 /projects/
 /backups/
+/.update-status.json
 
 __pycache__/

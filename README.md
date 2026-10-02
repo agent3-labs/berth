@@ -4,7 +4,8 @@ A deployment system that is a folder tree. Every app is a folder holding a
 Compose file and an env file, grouped by project and environment. The `berth`
 command ships those folders to a Docker Swarm as stacks, each pinned to the
 node you choose. Traefik routes domains to them, code-server is the interface
-you work in, and a deploy hook lets a pipeline redeploy an app.
+you work in, and a deploy hook lets a pipeline redeploy an app. A server keeps
+itself current the same way: a merge into `prod` updates it.
 
 This repository is generic: it holds no address, domain, password or app.
 Everything specific to a machine lives in files that Git ignores.
@@ -140,6 +141,7 @@ them.
 | Command | What it does |
 |---|---|
 | `berth setup` | What `setup.sh` runs |
+| `berth update` | Pulls this checkout's branch from `origin`, then runs setup from it |
 | `berth create <project> <env> <app> --repo <url> --branch <branch> --stack-file <path>` | Adds an app that comes from a Git repository |
 | `berth create <project> <env> <app> --template <name>` | Adds an app from a template in `templates/apps/` |
 | `berth deploy <project> <env> <app>` | Ships the app and waits until it is running |
@@ -149,6 +151,7 @@ them.
 | `berth logs <project> <env> <app>` | Follows the app's logs |
 | `berth backup <project> <env> <app>` | Archives the app's config and volumes |
 | `berth hook <project> <env> <app>` | Shows the URL and token that redeploy the app from outside |
+| `berth hook update` | Shows the URL and token that update Berth itself from outside |
 
 A core service takes one name instead of three: `berth deploy traefik`.
 
@@ -350,6 +353,59 @@ deploy:
       curl --fail-with-body -sS --max-time 600 -X POST
       -H "Authorization: Bearer $BERTH_HOOK_TOKEN" "$BERTH_HOOK_URL"
 ```
+
+## Keeping a server up to date
+
+Berth itself is updated the way its apps are: from a branch, by a hook.
+
+The repository has two branches. `dev` takes pushes. `prod` is the one a
+server follows, and it only moves when `dev` is merged into it. So clone a
+server from `prod`:
+
+```sh
+git clone --branch prod <this repository> berth
+```
+
+On the server:
+
+```sh
+berth update
+```
+
+pulls the branch its checkout is on from `origin`, then runs setup from the
+code it just pulled, so a changed template or a new step in setup takes effect
+too. It only ever fast-forwards, and it refuses to run over uncommitted changes
+to Berth's own files. `berth.env`, `core/` and `projects/` are this machine's
+own and are never touched by a pull.
+
+Fetching uses `GITLAB_USERNAME` and `GITLAB_TOKEN` from `berth.env` when the
+repository is on `GITLAB_HOST`, the same way app repositories are pulled.
+
+To have a merge do it for you, the hook server has one more hook:
+
+```sh
+berth hook update
+```
+
+prints its URL and token. A `POST` starts `berth update` and answers `202`
+straight away, because the update restarts the hook server and cannot answer
+from it afterwards. A `GET` to the same URL reports how the last update went:
+a `state:` line (`running`, `done` or `failed`), the commit the server is now
+on, and the end of setup's output.
+
+`scripts/request-update.sh` does both: it asks for the update, waits, and
+fails unless the server ends up on the commit it was given. The pipeline in
+`.gitlab-ci.yml` runs it for every commit that lands on `prod`. It needs two
+CI/CD variables on the GitLab project, both masked, with the values that
+`berth hook update` printed:
+
+| Variable | Value |
+|---|---|
+| `BERTH_UPDATE_URL` | the hook's URL |
+| `BERTH_UPDATE_TOKEN` | its token |
+
+Without them the job is skipped. The token is made from `HOOK_SECRET`, like
+every other hook's, and can start an update and nothing else.
 
 ## Zero-downtime deploys
 

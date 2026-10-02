@@ -1,0 +1,41 @@
+stages:
+  - test
+  - deploy
+
+# Pin every job to a self-hosted runner. Without a tag, GitLab offers the job
+# to its shared fleet as well, and those runners win the race every time.
+default:
+  tags:
+    - self-hosted
+
+# Two branches. `dev` takes pushes. `prod` is what a server follows: a merge
+# into it runs `update_server`, and the server pulls it and sets itself up again.
+
+check:
+  stage: test
+  image: python:3.12-alpine
+  interruptible: true
+  script:
+    - python -m py_compile scripts/berth.py
+    - python scripts/berth.py --help > /dev/null
+    - for script in setup.sh scripts/*.sh; do sh -n "$script"; done
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+
+# Tells the server to update itself, then waits until it reports the commit
+# this pipeline ran for.
+#
+# The server's address and token are not in this repository. They are this
+# project's CI/CD variables BERTH_UPDATE_URL and BERTH_UPDATE_TOKEN (masked),
+# and `berth hook update` on the server prints both. Without them the job is
+# skipped, so a copy of this repository with no server behind it stays green.
+update_server:
+  stage: deploy
+  image: alpine:3.20
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - sh scripts/request-update.sh "$CI_COMMIT_SHA"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "prod" && $BERTH_UPDATE_URL && $BERTH_UPDATE_TOKEN'

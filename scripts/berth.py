@@ -54,6 +54,13 @@ TRAEFIK_STATIC_FILE = "traefik.yml"
 TRAEFIK_STATIC_VARIANTS = {"http": "traefik.http.yml", "https": "traefik.https.yml"}
 DEPLOY_TIMEOUT_SECONDS = 180
 BACKUP_PORT = 9000
+# `berth update` records how it went here, for the hook that started it to report.
+UPDATE_STATUS_FILE = ROOT / ".update-status.json"
+# The systemd unit a hook-started update runs in. Its own unit, so the update can restart the hook server.
+UPDATE_UNIT = "berth-update"
+# What the update hook's token is made from. An app's is made from three names, so the two cannot collide.
+UPDATE_HOOK_NAMES = ["update"]
+UPDATE_DETAIL_LINE_COUNT = 40
 
 POLL_INTERVAL_SECONDS = 2
 # A deploy counts as converged once every poll in a row agrees, so a crash loop is not a success.
@@ -981,8 +988,98 @@ def set_up_machine() -> None:
         f"  code-server: {scheme}://{config['CODE_SERVER_DOMAIN']}\n"
         f"  also at:     http://{config['BERTH_NODE_ADDRESS']}:{config['CODE_SERVER_PORT']}\n"
         f"  hooks:       {scheme}://{config['HOOK_DOMAIN']} (berth hook <project> <env> <app> shows an app's hook)\n"
+        "  updates:     berth update (berth hook update shows the hook a pipeline calls)\n"
         "  next:        berth status"
     )
+
+
+def write_update_status(state: str, **details: str) -> None:
+    status = {"state": state, "at": datetime.now().astimezone().isoformat(timespec="seconds"), **details}
+    UPDATE_STATUS_FILE.write_text(json.dumps(status, indent=2) + "\n")
+
+
+def read_update_status() -> dict[str, str]:
+    if not UPDATE_STATUS_FILE.is_file():
+        return {"state": "never-run"}
+    return json.loads(UPDATE_STATUS_FILE.read_text())
+
+
+def update_berth() -> None:
+    """Bring this checkout to the tip of its branch on origin, then set the machine up from it."""
+    config = load_config()
+    write_update_status("running")
+    try:
+        branch = run_git(config, "symbolic-ref", "--short", "HEAD", cwd=ROOT)
+        # Only tracked files count: berth.env, core/ and projects/ are this machine's own and are ignored.
+        if run_git(config, "status", "--porcelain", "--untracked-files=no", cwd=ROOT):
+            raise BerthError(
+                "this checkout has changes to Berth's own files that are not committed. "
+                "Commit them or discard them, then update again."
+            )
+        earlier_commit = run_git(config, "rev-parse", "HEAD", cwd=ROOT)
+        run_git(config, "fetch", "origin", branch, cwd=ROOT)
+        # Fast-forward only: a server whose branch has left origin's is a problem to look at, not to merge over.
+        run_git(config, "merge", "--ff-only", "FETCH_HEAD", cwd=ROOT)
+        commit = run_git(config, "rev-parse", "HEAD", cwd=ROOT)
+        if commit == earlier_commit:
+            print(f"Already at the tip of {branch} ({commit[:8]})")
+        else:
+            print(f"Updated {branch} from {earlier_commit[:8]} to {commit[:8]}")
+
+        # Setup runs as a new process, so it is the code just pulled and not the code that pulled it.
+        setup = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "setup"], capture_output=True, text=True
+        )
+        setup_output = (setup.stdout + setup.stderr).strip()
+        print(setup_output)
+        if setup.returncode != 0:
+            raise BerthError(f"setup failed after the update:\n{setup_output}")
+
+        # The hook server holds the old code in memory until it restarts.
+        hook_server = resolve_target(["hook-server"])
+        if commit != earlier_commit and read_unit_state(hook_server) == "running":
+            restart_unit(hook_server, DEPLOY_TIMEOUT_SECONDS)
+    except BerthError as error:
+        write_update_status("failed", detail=str(error))
+        raise
+    detail_lines = setup_output.splitlines()[-UPDATE_DETAIL_LINE_COUNT:]
+    write_update_status("done", branch=branch, commit=commit, detail="\n".join(detail_lines))
+
+
+def is_update_running() -> bool:
+    shown = subprocess.run(
+        ["systemctl", "--user", "is-active", f"{UPDATE_UNIT}.service"], capture_output=True, text=True
+    )
+    return shown.stdout.strip() in ("active", "activating")
+
+
+def start_update() -> None:
+    """Run `berth update` in a systemd unit of its own, so it outlives the hook server it restarts."""
+    write_update_status("running")
+    started = subprocess.run(
+        [
+            "systemd-run", "--user", "--unit", UPDATE_UNIT, "--collect", "--quiet",
+            sys.executable, str(Path(__file__).resolve()), "update",
+        ],
+        capture_output=True, text=True,
+    )
+    if started.returncode != 0:
+        detail = started.stderr.strip() or "systemd-run failed"
+        write_update_status("failed", detail=detail)
+        raise BerthError(f"could not start the update: {detail}")
+
+
+def describe_update() -> str:
+    """The last update as text a pipeline can read: a `state:` line, a `commit:` line, then the detail."""
+    status = read_update_status()
+    state = status["state"]
+    if state == "running" and not is_update_running():
+        # The update's process is gone and never recorded an end.
+        state = "failed"
+        status["detail"] = f"the update stopped without finishing. See: journalctl --user --unit {UPDATE_UNIT}"
+    lines = [f"state: {state}"]
+    lines += [f"{name}: {status[name]}" for name in ("commit", "branch", "at") if name in status]
+    return "\n".join(lines) + "\n\n" + status.get("detail", "")
 
 
 def build_hook_token(secret: str, names: list[str]) -> str:
@@ -991,9 +1088,23 @@ def build_hook_token(secret: str, names: list[str]) -> str:
 
 
 def show_hook(names: list[str]) -> None:
-    resolve_target(names)
     config = load_config()
     scheme = "https" if config["TRAEFIK_ACME_EMAIL"] else "http"
+    if names == UPDATE_HOOK_NAMES:
+        url = f"{scheme}://{config['HOOK_DOMAIN']}/update"
+        token = build_hook_token(config["HOOK_SECRET"], names)
+        print(
+            f"URL:    {url}\n"
+            f"Token:  {token}\n\n"
+            "A POST with the token starts `berth update` on this machine and answers 202.\n"
+            "A GET with the token reports how the last update went:\n\n"
+            f'  curl -sS -X POST -H "Authorization: Bearer {token}" {url}\n'
+            f'  curl -sS -H "Authorization: Bearer {token}" {url}'
+        )
+        return
+    if len(names) != 3:
+        raise BerthError("give '<project> <env> <app>' for an app's hook, or 'update' for the hook that updates Berth")
+    resolve_target(names)
     url = f"{scheme}://{config['HOOK_DOMAIN']}/deploy/{'/'.join(names)}"
     token = build_hook_token(config["HOOK_SECRET"], names)
     print(
@@ -1005,12 +1116,14 @@ def show_hook(names: list[str]) -> None:
 
 
 class HookHandler(http.server.BaseHTTPRequestHandler):
-    """Answers POST /deploy/<project>/<env>/<app> by running `berth deploy <project> <env> <app>`."""
+    """Answers POST /deploy/<project>/<env>/<app> by running `berth deploy <project> <env> <app>`,
+    and POST /update by starting `berth update`."""
 
     secret = ""
     # One deploy per target at a time; a second request for the same target waits its turn.
     target_locks: dict[str, threading.Lock] = {}
     target_locks_guard = threading.Lock()
+    update_guard = threading.Lock()
 
     def respond(self, status: int, text: str) -> None:
         body = (text.rstrip() + "\n").encode()
@@ -1020,10 +1133,43 @@ class HookHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def is_update_request(self) -> bool:
+        return self.path.strip("/") == "update"
+
+    def has_update_token(self) -> bool:
+        expected_header = f"Bearer {build_hook_token(self.secret, UPDATE_HOOK_NAMES)}"
+        return hmac.compare_digest(self.headers.get("Authorization", ""), expected_header)
+
     def do_GET(self) -> None:
-        self.respond(405, "use POST /deploy/<project>/<env>/<app>")
+        if not self.is_update_request():
+            self.respond(405, "use POST /deploy/<project>/<env>/<app>")
+        elif not self.has_update_token():
+            self.respond(401, "missing or wrong token")
+        else:
+            self.respond(200, describe_update())
+
+    def start_update(self) -> None:
+        if not self.has_update_token():
+            self.respond(401, "missing or wrong token")
+            return
+        with self.update_guard:
+            if is_update_running():
+                self.respond(409, "an update is already running")
+                return
+            try:
+                start_update()
+            except BerthError as error:
+                print(f"update: FAILED to start: {error}", flush=True)
+                self.respond(500, str(error))
+                return
+        print("update: started", flush=True)
+        # The update restarts this server, so it cannot wait here for the result. GET /update has it.
+        self.respond(202, "update started. GET /update reports how it went.")
 
     def do_POST(self) -> None:
+        if self.is_update_request():
+            self.start_update()
+            return
         parts = self.path.strip("/").split("/")
         if len(parts) != 4 or parts[0] != "deploy" or not all(NAME_PATTERN.match(part) for part in parts[1:]):
             self.respond(404, "use POST /deploy/<project>/<env>/<app>")
@@ -1071,6 +1217,7 @@ def build_parser() -> argparse.ArgumentParser:
     target_help = "'<core-service>' or '<project> <env> <app>'"
 
     commands.add_parser("setup", help="prepare this machine from berth.env; safe to run again")
+    commands.add_parser("update", help="pull this checkout's branch from origin, then run setup from it")
 
     create = commands.add_parser("create", help="scaffold a new app folder from a template")
     create.add_argument("project")
@@ -1106,10 +1253,8 @@ def build_parser() -> argparse.ArgumentParser:
     backup = commands.add_parser("backup", help="archive the target's config and volumes")
     backup.add_argument("target", nargs="+", help=target_help)
 
-    hook = commands.add_parser("hook", help="show the URL and token that redeploy an app from outside")
-    hook.add_argument("project")
-    hook.add_argument("env")
-    hook.add_argument("app")
+    hook = commands.add_parser("hook", help="show the URL and token of a hook: an app's, or the one that updates Berth")
+    hook.add_argument("names", nargs="+", metavar="name", help="'<project> <env> <app>', or 'update'")
 
     commands.add_parser("serve-hooks", help="run the deploy hook server; the hook-server service runs this")
 
@@ -1121,6 +1266,8 @@ def main() -> int:
     try:
         if args.command == "setup":
             set_up_machine()
+        elif args.command == "update":
+            update_berth()
         elif args.command == "create":
             values = {
                 "image": args.image, "domain": args.domain, "port": args.port, "node": args.node,
@@ -1141,7 +1288,7 @@ def main() -> int:
         elif args.command == "backup":
             backup_target(resolve_target(args.target))
         elif args.command == "hook":
-            show_hook([args.project, args.env, args.app])
+            show_hook(args.names)
         elif args.command == "serve-hooks":
             serve_hooks()
     except BerthError as error:
