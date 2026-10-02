@@ -1,0 +1,48 @@
+# Written by setup from templates/core/traefik. To change it, edit the template
+# or berth.env, then run ./setup.sh again.
+#
+# HTTPS with certificates from Let's Encrypt, because berth.env sets
+# TRAEFIK_ACME_EMAIL. Every domain is redirected from HTTP to HTTPS.
+
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+  websecure:
+    address: ":443"
+    http:
+      # Every route gets a certificate without asking for one in its labels.
+      tls:
+        certResolver: letsencrypt
+
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: {{TRAEFIK_ACME_EMAIL}}
+      storage: /certificates/acme.json
+      # Let's Encrypt checks each domain over port 80, so the domain must
+      # resolve to this machine's public address.
+      httpChallenge:
+        entryPoint: web
+
+providers:
+  # Apps: routed by the traefik.* labels under `deploy.labels` in their Compose
+  # file, on whichever node they run.
+  swarm:
+    exposedByDefault: false
+    network: berth-proxy
+    # How often Traefik checks the swarm for new or changed apps.
+    refreshSeconds: 5
+  # Anything else: one file per route in routes/, picked up without a restart.
+  file:
+    directory: /etc/traefik/routes
+    watch: true
+
+log:
+  level: INFO
+
+accessLog: {}

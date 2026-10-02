@@ -1,0 +1,20 @@
+# Written by setup from templates/core/code-server. To change it, edit the
+# template or berth.env, then run ./setup.sh again.
+#
+# code-server runs on this machine under systemd, not in the swarm, so the
+# deployment interface keeps working when the swarm or Traefik is broken.
+
+[Unit]
+Description=code-server, the Berth deployment interface
+After=network-online.target
+
+[Service]
+EnvironmentFile={{BERTH_ROOT}}/berth.env
+# code-server reads its login password from PASSWORD. `$$` is a literal `$` for the shell.
+ExecStart=/bin/sh -c 'PASSWORD="$$CODE_SERVER_PASSWORD" exec "%h/.local/bin/code-server" --config "{{BERTH_ROOT}}/core/code-server/config.yaml" "{{BERTH_ROOT}}"'
+# The address may not exist yet at boot, so keep retrying.
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

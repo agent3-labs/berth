@@ -1,0 +1,11 @@
+# Written by setup from templates/core/code-server. To change it, edit the
+# template or berth.env, then run ./setup.sh again.
+
+# BERTH_NODE_ADDRESS and CODE_SERVER_PORT in berth.env.
+bind-addr: {{BERTH_NODE_ADDRESS}}:{{CODE_SERVER_PORT}}
+
+# The password is CODE_SERVER_PASSWORD in berth.env.
+auth: password
+
+# TLS is the reverse proxy's job, not code-server's.
+cert: false

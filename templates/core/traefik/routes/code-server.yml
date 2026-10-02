@@ -1,0 +1,24 @@
+# Written by setup from templates/core/traefik. To change it, edit the template
+# or berth.env, then run ./setup.sh again.
+#
+# Gives code-server its domain through Traefik.
+
+http:
+  routers:
+    code-server:
+      rule: Host(`{{CODE_SERVER_DOMAIN}}`)
+      service: code-server
+      middlewares:
+        - code-server-allowed-ranges
+
+  services:
+    code-server:
+      loadBalancer:
+        servers:
+          - url: http://{{BERTH_NODE_ADDRESS}}:{{CODE_SERVER_PORT}}
+
+  middlewares:
+    # CODE_SERVER_ALLOWED_RANGES in berth.env.
+    code-server-allowed-ranges:
+      ipAllowList:
+        sourceRange: [{{CODE_SERVER_ALLOWED_RANGES}}]

@@ -1,0 +1,11 @@
+# This machine's configuration and secrets.
+/berth.env
+.env
+!/templates/**/.env
+
+# Written by setup and by `berth create`, so specific to this machine.
+/core/
+/apps/
+/backups/
+
+__pycache__/

@@ -1,0 +1,26 @@
+# Written by setup from templates/core/traefik. To change it, edit the template
+# or berth.env, then run ./setup.sh again.
+#
+# Plain HTTP only, because berth.env leaves TRAEFIK_ACME_EMAIL empty.
+
+entryPoints:
+  web:
+    address: ":80"
+
+providers:
+  # Apps: routed by the traefik.* labels under `deploy.labels` in their Compose
+  # file, on whichever node they run.
+  swarm:
+    exposedByDefault: false
+    network: berth-proxy
+    # How often Traefik checks the swarm for new or changed apps.
+    refreshSeconds: 5
+  # Anything else: one file per route in routes/, picked up without a restart.
+  file:
+    directory: /etc/traefik/routes
+    watch: true
+
+log:
+  level: INFO
+
+accessLog: {}

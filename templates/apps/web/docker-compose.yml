@@ -1,0 +1,26 @@
+services:
+  {{app}}:
+    image: {{image}}
+    env_file: .env
+    networks:
+      - berth-proxy
+    deploy:
+      placement:
+        constraints:
+          # The node this app runs on. Its volumes live on that node and do not follow it.
+          - node.hostname == {{node}}
+      update_config:
+        # Start the new version before stopping the old one, and go back if it fails.
+        # Remove `order` for an app with a volume, so two copies never share its data.
+        order: start-first
+        failure_action: rollback
+      labels:
+        traefik.enable: "true"
+        # Route through the swarm's own load balancer, which follows tasks as they move.
+        traefik.swarm.lbswarm: "true"
+        traefik.http.routers.{{app}}-{{env}}.rule: Host(`{{domain}}`)
+        traefik.http.services.{{app}}-{{env}}.loadbalancer.server.port: "{{port}}"
+
+networks:
+  berth-proxy:
+    external: true
