@@ -396,13 +396,13 @@ on, and the end of setup's output.
 `scripts/request-update.sh` does both: it asks for the update, waits, and
 fails unless the server ends up on the commit it was given. The pipeline in
 `.gitlab-ci.yml` runs it for every commit that lands on `prod`. It needs two
-CI/CD variables on the GitLab project, both masked, with the values that
+CI/CD variables on the GitLab project, with the values that
 `berth hook update` printed:
 
 | Variable | Value |
 |---|---|
 | `BERTH_UPDATE_URL` | the hook's URL |
-| `BERTH_UPDATE_TOKEN` | its token |
+| `BERTH_UPDATE_TOKEN` | its token. Mask it, and protect it along with the `prod` branch |
 
 Without them the job is skipped. The token is made from `HOOK_SECRET`, like
 every other hook's, and can start an update and nothing else.
