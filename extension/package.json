@@ -4,7 +4,7 @@
   "description": "A view of the status folder Berth writes: every node, project, app and site, the network between the machines, what is wrong right now, and buttons that run berth commands.",
   "version": "0.2.0",
   "publisher": "berth",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "private": true,
   "engines": {
     "vscode": "^1.85.0"

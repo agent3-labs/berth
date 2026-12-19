@@ -15,7 +15,7 @@ Everything specific to a machine lives in files that Git ignores.
 On a machine with Docker Engine and Python 3:
 
 ```sh
-git clone <this repository> berth && cd berth
+git clone https://github.com/agent3-labs/berth.git && cd berth
 cp berth.env.example berth.env     # then fill in every value
 ./setup.sh
 ```
@@ -373,7 +373,7 @@ server follows, and it only moves when `dev` is merged into it. So clone a
 server from `prod`:
 
 ```sh
-git clone --branch prod <this repository> berth
+git clone --branch prod https://github.com/agent3-labs/berth.git
 ```
 
 On the server:
@@ -628,3 +628,14 @@ It has two addresses:
 To change its address, port, password or version, edit `berth.env` and run
 `./setup.sh`. Setup restarts code-server last, so a setup started from
 code-server's own terminal ends at that step; reload the page afterwards.
+
+## Contributing
+
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md)
+says how a change gets in, and [SECURITY.md](SECURITY.md) how to report a
+vulnerability privately.
+
+## License
+
+Berth is licensed under the [Apache License 2.0](LICENSE).
+Contributions are accepted under the same license.

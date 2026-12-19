@@ -17,5 +17,9 @@ extension/
 scripts/request-update.sh
 scripts/send-ssh-key.sh
 
+# For people working on Berth.
+CONTRIBUTING.md
+SECURITY.md
+
 # This list.
 .serverignore
